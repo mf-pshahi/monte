@@ -301,7 +301,7 @@ impl BasedOrders {
                 if self
                     .orders
                     .get(parent_id)
-                    .is_some_and(|parent| !parent.terminal)
+                    .is_some_and(|parent| !parent.terminal && parent.ending.is_none())
                 {
                     events.push(VenueEvent::local(OrderEvent::CancelRejected {
                         timestamp: now_ns,

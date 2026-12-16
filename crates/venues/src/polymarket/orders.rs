@@ -195,14 +195,30 @@ impl PolymarketOrderTracker {
         }
     }
 
-    /// Clear `cancel_requested` on every non-terminal order. For a failed batch,
-    /// clear only its requested IDs with `clear_cancel_requested`.
-    pub fn clear_cancel_all_requested(&mut self) {
-        for order in self.by_venue_id.values_mut() {
-            if !order.terminal {
-                order.cancel_requested = false;
+    /// Process a failed `DELETE /cancel-market-orders` call for `WorkerCommand::CancelAll`.
+    pub fn on_cancel_all_error(
+        &mut self,
+        requested: &[InternalOrderId],
+        reason: RejectReason,
+        timestamp: Timestamp,
+    ) -> Vec<VenueEvent> {
+        let mut events = Vec::new();
+        for internal_id in requested {
+            if let Some(venue_id) = self.venue_id_by_internal.get(internal_id)
+                && let Some(order) = self.by_venue_id.get(venue_id)
+                && order.terminal
+            {
+                continue;
             }
+            self.clear_cancel_requested(internal_id);
+            events.push(VenueEvent::local(OrderEvent::CancelRejected {
+                timestamp,
+                internal_order_id: internal_id.clone(),
+                reason: reason.clone(),
+                transaction_hash: None,
+            }));
         }
+        events
     }
 
     /// Process the synchronous `POST /order` response.
@@ -1270,6 +1286,82 @@ mod tests {
         assert!(matches!(&individual[0].event, OrderEvent::CancelAccepted { internal_order_id, .. }
             if internal_order_id.as_str() == "c"));
         assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn cancel_all_error_skips_terminal_orders_and_preserves_unrelated_cancel_requests() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        for (id, oid) in [("a", "0xa"), ("b", "0xb"), ("c", "0xc")] {
+            let req = submit_req(id, Side::Buy, OrderType::Limit, TimeInForce::Gtc, 10.0);
+            tracker.on_post_order_response(
+                &req,
+                PostOrderResponse {
+                    success: true,
+                    error_msg: None,
+                    order_id: oid.to_owned(),
+                    status: "live".to_owned(),
+                    making_amount: String::new(),
+                    taking_amount: String::new(),
+                    transaction_hashes: vec![],
+                    trade_ids: vec![],
+                },
+            );
+        }
+        // Targeted cancel is already in flight for `c`; batch cancel-all covers `a` and `b`.
+        let _ = tracker.mark_cancel_requested(&InternalOrderId::from("c"));
+        let requested = vec![InternalOrderId::from("a"), InternalOrderId::from("b")];
+        tracker.mark_cancel_all_requested(&requested);
+
+        // `a` closes on WS before the REST cancel-all error returns.
+        let closed_a = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xa".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "CANCELLATION".to_owned(),
+                status: Some("CANCELED".to_owned()),
+                original_size: None,
+                size_matched: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &closed_a[0].event,
+            OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "a"
+        ));
+
+        let rejected = tracker.on_cancel_all_error(
+            &requested,
+            RejectReason::NotSent("timeout".to_owned()),
+            123,
+        );
+        assert_eq!(rejected.len(), 1);
+        assert!(matches!(
+            &rejected[0].event,
+            OrderEvent::CancelRejected { internal_order_id, .. } if internal_order_id.as_str() == "b"
+        ));
+
+        // `c`'s independent targeted cancel must still emit CancelAccepted on WS.
+        let closed_c = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xc".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "CANCELLATION".to_owned(),
+                status: Some("CANCELED".to_owned()),
+                original_size: None,
+                size_matched: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &closed_c[0].event,
+            OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "c"
+        ));
     }
 
     #[test]

@@ -557,8 +557,10 @@ impl LiveVenue for MultiLiveVenue {
         let mut swept = Vec::new();
         let mut errors = Vec::new();
         for venue in &mut self.venues {
-            let sweep_worker =
-                unresolved.is_none_or(|instruments| instruments.contains(&venue.instrument));
+            let sweep_worker = unresolved
+                .is_none_or(|instruments| instruments.contains(&venue.instrument))
+                || venue.failed.is_some()
+                || venue.slot.venue().check_health().is_err();
             match venue.slot.sweep_after_shutdown(sweep_worker) {
                 Ok(Some(summary)) => swept.push(summary),
                 Ok(None) => {}
