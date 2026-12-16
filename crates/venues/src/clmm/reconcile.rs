@@ -144,7 +144,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                     });
                 }
             }
-            PendingAction::CancelAll(ids) => {
+            PendingAction::CancelAll { ids, .. } => {
                 for id in ids {
                     out.push(OrderEvent::CancelRejected {
                         timestamp: ts,
@@ -391,7 +391,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                     transaction_hash: Some(tx_hash),
                 });
             }
-            PendingAction::CancelAll(ids) => {
+            PendingAction::CancelAll { ids, .. } => {
                 let mut remaining: HashSet<_> = ids.into_iter().collect();
                 for ev in decoded {
                     if let ExecutorEvent::LimitCanceled {
