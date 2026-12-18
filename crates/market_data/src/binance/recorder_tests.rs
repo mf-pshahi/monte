@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::test_env::{
-    run_until_done, scripted_socket, segment_definition, segment_files, serve_json, silent_socket,
-    with_recorder_env,
+    pinging_socket, run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
+    silent_socket, with_recorder_env,
 };
 use std::sync::atomic::Ordering;
 
@@ -362,6 +362,31 @@ fn a_silent_connection_ends_the_recorder() {
                 error
                     .to_string()
                     .contains("Binance usdm websocket silent for"),
+                "{error:#}"
+            );
+        },
+    );
+}
+
+/// A connection that keeps pinging but sends no data, without closing, ends
+/// the recorder within `DATA_SILENCE_LIMIT`, though its frames keep
+/// `SILENCE_LIMIT` from firing.
+#[test]
+fn a_connection_that_only_pings_ends_the_recorder() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let usdm = runtime.block_on(pinging_socket());
+    with_binance(
+        &runtime,
+        "binance_pinging",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", &usdm.url),
+        Some("perp"),
+        |_| {
+            let error = run_until_done(&runtime, run_from_env).expect_err("no data");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Binance usdm websocket sent no data for"),
                 "{error:#}"
             );
         },

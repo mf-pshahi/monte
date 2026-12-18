@@ -69,10 +69,12 @@ and process layout.
 | Extended | [✓](venues/market-data/extended.md) | [✓](venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
 | Gate | [✓](venues/market-data/gate.md) |  | CEX | Spot, perpetual | Levels |
 | Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
+| Kalshi | [✓](venues/market-data/kalshi.md) | [✓](venues/order-entry/kalshi.md) | Off-chain | Binary event, perpetual | Levels |
 | Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | CEX | Spot | Levels |
 | KuCoin | [✓](venues/market-data/kucoin.md) |  | CEX | Spot, perpetual | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | CEX | Spot, perpetual | Levels |
+| Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | Monad | PT, YT (AMM) | Levels, drawn from each pool |
 | Polymarket | [✓](venues/market-data/polymarket.md) | [✓](venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
 | QFEX | [✓](venues/market-data/qfex.md) | [✓](venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
 | Travix | [✓](venues/market-data/travix.md) | [✓](venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |
@@ -167,6 +169,9 @@ each piece works underneath is in the internals sections below.
 - **Record market data**
   - [Live Recording Setup](operations/recorder-setup/README.md): recorder
     environment, per-venue settings, supervision, and repair.
+  - [External Feeds & Archiving](operations/external-feeds.md): publish
+    canonical envelopes from external producers, archive them with
+    `envelope_archiver`, and replay them in research and simulation.
   - [Data Backfill](operations/data-backfill/README.md): record a past range,
     build fixtures, and repair history.
   - [Data Dashboard](operations/dashboard.md): coverage and hourly stats.
@@ -175,6 +180,9 @@ each piece works underneath is in the internals sections below.
 - **Trade live**
   - [Running Live Strategies](operations/live-strategies.md): shadow mode,
     live mode, and pre-trade checks.
+  - [Headless Signal Runner](operations/signal-runner.md): stream live
+    `SignalGraph` outputs to external consumers over NATS, TCP, Unix sockets,
+    or stdout without trading.
   - [Using Testnets](operations/testnets.md): running order entry and recorders
     against testnet/staging deployments instead of mainnet.
   - [Order Entry](venues/order-entry/README.md): how each venue's order

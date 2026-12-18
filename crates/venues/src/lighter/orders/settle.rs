@@ -19,11 +19,7 @@ impl LighterOrders {
         self.in_flight.clear();
         self.executing.clear();
         self.next_nonce = None;
-        for index in std::mem::take(&mut self.queued_cancels) {
-            if let Some(order) = self.orders.get_mut(&index) {
-                order.cancel = CancelState::Sent;
-            }
-        }
+        self.cover_queued_cancels();
         let mut events = Vec::new();
         for index in std::mem::take(&mut self.queued_places) {
             if self.orders.contains_key(&index) {
@@ -45,8 +41,14 @@ impl LighterOrders {
     /// covers them. Orders the strategy did not ask to cancel still end as
     /// expired.
     pub(crate) fn cover_queued_cancels(&mut self) {
+        self.queued_cancel_all = false;
         for index in std::mem::take(&mut self.queued_cancels) {
             if let Some(order) = self.orders.get_mut(&index) {
+                order.cancel = CancelState::Sent;
+            }
+        }
+        for order in self.orders.values_mut() {
+            if order.in_cancel_all && order.cancel == CancelState::Queued {
                 order.cancel = CancelState::Sent;
             }
         }

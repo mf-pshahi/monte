@@ -557,8 +557,10 @@ impl LiveVenue for MultiLiveVenue {
         let mut swept = Vec::new();
         let mut errors = Vec::new();
         for venue in &mut self.venues {
-            let sweep_worker =
-                unresolved.is_none_or(|instruments| instruments.contains(&venue.instrument));
+            let sweep_worker = unresolved
+                .is_none_or(|instruments| instruments.contains(&venue.instrument))
+                || venue.failed.is_some()
+                || venue.slot.venue().check_health().is_err();
             match venue.slot.sweep_after_shutdown(sweep_worker) {
                 Ok(Some(summary)) => swept.push(summary),
                 Ok(None) => {}
@@ -620,6 +622,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Qfex(_)
             | VenueConfig::Travix(_)
             | VenueConfig::Polymarket(_)
+            | VenueConfig::Kalshi(_)
             | VenueConfig::Univ3(_)
             | VenueConfig::Univ4(_) => {
                 let (venue, grace, rules) = build_worker_live_venue(venue_config)?;
@@ -770,6 +773,16 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     strategy_key::api_key_fingerprint(&creds.api_key)
                 )
             }
+            VenueConfig::Kalshi(kalshi) => {
+                let creds = crate::kalshi::kalshi_credentials(kalshi)
+                    .map_err(|error| CliError::Live(format!("Kalshi: {error}")))?;
+                let key_fp = strategy_key::api_key_fingerprint(&creds.api_key_id);
+                if let Some(sub) = kalshi.subaccount {
+                    let sub_key = format!("kalshi:subaccount:{key_fp}:{sub}");
+                    by_address.entry(sub_key).or_default().push(venue);
+                }
+                format!("kalshi:api:{key_fp}")
+            }
             VenueConfig::Hyperliquid(hl) => {
                 let signer_addr = strategy_key::from_env_named(venue.private_key_env())
                     .and_then(|key| strategy_key::address(&key))
@@ -818,6 +831,10 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                             "account_id"
                         }
                         VenueConfig::Qfex(qfex) => qfex.api_key_env(),
+                        VenueConfig::Kalshi(_) if address.starts_with("kalshi:subaccount:") => {
+                            "subaccount"
+                        }
+                        VenueConfig::Kalshi(kalshi) => kalshi.api_key_env(),
                         _ => venue.private_key_env(),
                     };
                     format!("{} ({key_env})", venue.venue_type())

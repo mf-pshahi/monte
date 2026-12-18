@@ -1652,6 +1652,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "libm",
  "monte-config",
  "monte-core",
  "monte-engine",
@@ -1729,6 +1730,7 @@ dependencies = [
  "monte-venues",
  "serde",
  "serde_json",
+ "socket2",
  "tikv-jemallocator",
  "tokio",
 ]

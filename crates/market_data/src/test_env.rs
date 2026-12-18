@@ -221,6 +221,40 @@ pub(crate) async fn silent_socket() -> VenueSocket {
     serve_socket(0, 0, Vec::new()).await
 }
 
+/// A websocket that holds every connection open and pings it every 200 ms
+/// but never sends data, as a connection whose streams stopped can.
+pub(crate) async fn pinging_socket() -> VenueSocket {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut ping = tokio::time::interval(std::time::Duration::from_millis(200));
+                loop {
+                    tokio::select! {
+                        _ = ping.tick() => {
+                            if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        message = socket.next() => {
+                            if !matches!(message, Some(Ok(_))) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    VenueSocket { url, connections }
+}
+
 async fn serve_socket(scripted: usize, reads: usize, messages: Vec<JsonValue>) -> VenueSocket {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
