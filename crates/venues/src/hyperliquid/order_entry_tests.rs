@@ -3,7 +3,8 @@ use super::live::{
     spawn_live_venue_with_heartbeat,
 };
 use super::orders::{
-    ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_POSTS_IN_FLIGHT, cloid_text,
+    ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_BATCH_SIZE, MAX_POSTS_IN_FLIGHT,
+    cloid_text,
 };
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
@@ -79,7 +80,10 @@ fn posts(orders: &mut HyperliquidOrders) -> Vec<Value> {
         .take_posts(NOW)
         .unwrap()
         .iter()
-        .map(|post| serde_json::from_str(&post.text).unwrap())
+        .map(|post| {
+            orders.mark_sending(post.id);
+            serde_json::from_str(&post.text).unwrap()
+        })
         .collect()
 }
 
@@ -191,14 +195,14 @@ fn a_replace_is_one_modify_that_cancels_the_old_order_and_rests_the_new() {
         &json!({"type": "batchModify", "modifies": [{
             "oid": cloid_text(cloid(1)),
             "order": {"a": 0, "b": true, "p": "60001", "s": "0.003", "r": false,
-                      "t": {"limit": {"tif": "Alo"}}, "c": cloid_text(cloid(2))},
+                      "t": {"limit": {"tif": "Alo"}}, "c": cloid_text(cloid(1))},
         }]})
     );
     let accepted = events(
         &mut orders,
         reply(
             &posts[0],
-            json!([{"resting": {"oid": 78, "cloid": cloid_text(cloid(2))}}]),
+            json!([{"resting": {"oid": 78, "cloid": cloid_text(cloid(1))}}]),
         ),
     );
     assert!(
@@ -250,7 +254,7 @@ fn a_modify_whose_new_order_is_refused_still_cancels_the_old_order() {
 /// the old order stays pending cancel until that update arrives.
 #[test]
 fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() {
-    // Unacknowledged parent: modify may have overtaken the placement, so roll back.
+    // Unacknowledged parent (already sent): modify may have overtaken the placement, so roll back.
     let mut orders = orders();
     orders
         .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
@@ -375,72 +379,1066 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     );
 }
 
-/// The new order of an unanswered modify can be modified at once. Applied in
-/// order, the chain ends at the last; a modify that overtakes the one it names
-/// is refused and rolls back, leaving that order to arrive and rest.
 #[test]
-fn a_modify_can_name_the_new_order_of_an_unanswered_modify() {
-    for overtaken in [false, true] {
+fn a_rejected_middle_modify_does_not_roll_back_the_shared_quote() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    let rejected = events(&mut orders, modify_error(&sent[1], "rate limited"));
+    assert!(
+        matches!(rejected.as_slice(),[OrderEvent::Rejected {internal_order_id,..}] if internal_order_id.as_str()=="c")
+    );
+    for (i, oid) in [(2, 79), (0, 78)] {
+        events(
+            &mut orders,
+            reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+        );
+    }
+    for oid in [77, 78] {
+        events(
+            &mut orders,
+            update(cloid(1), oid, "canceled", "0.003", "0.003"),
+        );
+    }
+    assert_eq!(orders.open_orders().len(), 1);
+    orders.replace(&replace("d", "e", 60_004.0), NOW).unwrap();
+}
+
+fn three_modifies(orders: &mut HyperliquidOrders) -> Vec<Value> {
+    resting(orders, "a", 0.003, 77);
+    [("a", "b"), ("b", "c"), ("c", "d")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (old, new))| {
+            orders
+                .replace(&replace(old, new, 60_001.0 + i as f64), NOW)
+                .unwrap();
+            let post = posts(orders).remove(0);
+            let entry = &action(&post)["modifies"][0];
+            assert_eq!(entry["oid"], cloid_text(cloid(1)));
+            assert_eq!(entry["order"]["c"], entry["oid"]);
+            post
+        })
+        .collect()
+}
+
+#[test]
+fn a_middle_rejection_rechecks_the_older_survivor_regardless_of_reply_order() {
+    for reject_last in [false, true] {
         let mut orders = orders();
-        resting(&mut orders, "o1", 0.003, 77);
-        orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
-        let first = posts(&mut orders).remove(0);
-        orders.replace(&replace("o2", "o3", 60_002.0), NOW).unwrap();
-        let second = posts(&mut orders).remove(0);
-        assert_eq!(action(&second)["modifies"][0]["oid"], cloid_text(cloid(2)));
-        let resting_as =
-            |oid: u64, n: u64| json!([{"resting": {"oid": oid, "cloid": cloid_text(cloid(n))}}]);
-        let accepted = |events: Vec<OrderEvent>| {
-            events
+        let sent = three_modifies(&mut orders);
+        // D runs first, then B displaces it. Only C is refused.
+        let refusal = modify_error(&sent[1], "venue refused modify");
+        let mut seen = vec![];
+        if !reject_last {
+            seen.extend(events(&mut orders, refusal.clone()));
+        }
+        for (index, oid) in [(2, 78), (0, 79)] {
+            seen.extend(events(
+                &mut orders,
+                reply(&sent[index], json!([{"resting":{"oid":oid}}])),
+            ));
+        }
+        for oid in [77, 78] {
+            seen.extend(events(
+                &mut orders,
+                update(cloid(1), oid, "canceled", "0.003", "0.003"),
+            ));
+        }
+        if reject_last {
+            seen.extend(events(&mut orders, refusal));
+        }
+        let restores: Vec<_> = seen
+            .iter()
+            .filter_map(|event| match event {
+                OrderEvent::CancelRejected {
+                    internal_order_id,
+                    reason,
+                    ..
+                } => Some((internal_order_id.as_str(), reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restores, [("b", &RejectReason::ModifyOvertaken)]);
+        assert_eq!(orders.open_orders().len(), 1);
+        orders.replace(&replace("b", "e", 60_003.), NOW).unwrap();
+    }
+}
+
+#[test]
+fn pipelined_modifies_find_the_survivor_in_every_execution_and_reply_order() {
+    let permutations = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for execution in permutations {
+        for replies in permutations {
+            let mut orders = orders();
+            let sent = three_modifies(&mut orders);
+            let mut oids = [0; 3];
+            for (index, request) in execution.into_iter().enumerate() {
+                oids[request] = 78 + index as u64;
+            }
+            let mut seen = vec![];
+            // Terminal updates can precede the replies that identify them.
+            for oid in [79, 77, 78] {
+                let msg = update(cloid(1), oid, "canceled", "0.003", "0.003");
+                seen.extend(orders.on_text(&msg.to_string(), NOW).unwrap());
+            }
+            for request in replies {
+                let msg = reply(&sent[request], json!([{"resting":{"oid":oids[request]}}]));
+                seen.extend(orders.on_text(&msg.to_string(), NOW).unwrap());
+            }
+            let winner = ["b", "c", "d"][execution[2]];
+            let restored: Vec<_> = seen
                 .iter()
-                .filter_map(|event| match event {
-                    OrderEvent::Accepted {
-                        internal_order_id, ..
-                    } => Some(internal_order_id.to_string()),
+                .filter_map(|e| match &e.event {
+                    OrderEvent::CancelRejected {
+                        internal_order_id,
+                        reason: RejectReason::ModifyOvertaken,
+                        ..
+                    } => Some(internal_order_id.as_str()),
                     _ => None,
                 })
-                .collect::<Vec<_>>()
-        };
-        if overtaken {
+                .collect();
+            assert_eq!(restored, if winner == "d" { vec![] } else { vec![winner] });
+            assert_eq!(orders.open_orders().len(), 1);
+            orders
+                .replace(&replace(winner, "e", 60_004.0), NOW)
+                .unwrap();
             assert_eq!(
-                events(
-                    &mut orders,
-                    modify_error(&second, "Cannot modify canceled or filled order")
+                action(&posts(&mut orders)[0])["modifies"][0]["oid"],
+                cloid_text(cloid(1))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_full_fill_never_restores_a_superseded_order_with_a_delayed_cancel() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    for (i, oid) in [(0, 78), (1, 79), (2, 80)] {
+        events(
+            &mut orders,
+            reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+        );
+    }
+    for oid in [77, 79] {
+        events(
+            &mut orders,
+            update(cloid(1), oid, "canceled", "0.003", "0.003"),
+        );
+    }
+    let result = events(
+        &mut orders,
+        fills(vec![fill_json(80, 1, "B", "0.003", false)]),
+    );
+    assert!(matches!(result.as_slice(), [OrderEvent::Filled { .. }]));
+    assert_eq!(
+        events(
+            &mut orders,
+            update(cloid(1), 78, "canceled", "0.003", "0.003")
+        ),
+        vec![cancel_accepted("b")]
+    );
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn canceled_versions_waiting_for_partial_fills_do_not_hide_the_survivor() {
+    for delayed in [77, 79] {
+        let mut orders = orders();
+        let sent = three_modifies(&mut orders);
+        // C then D then B. A or D was partially filled before cancellation.
+        for (i, oid) in [(1, 78), (2, 79), (0, 80)] {
+            events(
+                &mut orders,
+                reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+            );
+        }
+        let mut seen = Vec::new();
+        for oid in [77, 78, 79]
+            .into_iter()
+            .filter(|oid| *oid != delayed)
+            .chain([delayed])
+        {
+            seen.extend(events(
+                &mut orders,
+                update(
+                    cloid(1),
+                    oid,
+                    "canceled",
+                    "0.003",
+                    if oid == delayed { "0.002" } else { "0.003" },
                 ),
-                vec![
-                    rolled_back("o2"),
-                    rejected("o3", RejectReason::ReplacedOrderGone)
-                ]
-            );
-            assert_eq!(
-                accepted(events(&mut orders, reply(&first, resting_as(78, 2)))),
-                ["o2"]
-            );
+            ));
+        }
+        let expected = if delayed == 77 { "a" } else { "d" };
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, OrderEvent::CancelRejected {
+            internal_order_id, reason: RejectReason::ModifyFillPending, ..
+        } if internal_order_id.as_str() == expected))
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, OrderEvent::Expired {
+            internal_order_id, ..
+        } if internal_order_id.as_str() == expected))
+        );
+        assert!(
+            matches!(seen.last(),Some(OrderEvent::CancelRejected{internal_order_id, reason:RejectReason::ModifyOvertaken,..}) if internal_order_id.as_str()=="b")
+        );
+        assert_eq!(orders.cancel(&cancel("b", Side::Buy)), CancelAction::Queued);
+        assert_eq!(
+            action(&posts(&mut orders)[0])["cancels"][0]["cloid"],
+            cloid_text(cloid(1))
+        );
+        let late = events(
+            &mut orders,
+            fills(vec![fill_json(delayed, 1, "B", "0.001", false)]),
+        );
+        assert!(
+            matches!(&late[0], OrderEvent::Filled{internal_order_id,..} if internal_order_id.as_str()==expected)
+        );
+        assert_eq!(late.len(), 2);
+        if delayed == 77 {
+            assert_eq!(late[1], cancel_accepted("a"));
         } else {
-            assert_eq!(
-                accepted(events(&mut orders, reply(&first, resting_as(78, 2)))),
-                ["o2"]
-            );
-            assert_eq!(
-                accepted(events(&mut orders, reply(&second, resting_as(79, 3)))),
-                ["o3"]
-            );
-            assert_eq!(
-                events(
-                    &mut orders,
-                    update(cloid(2), 78, "canceled", "0.003", "0.003")
-                ),
-                vec![cancel_accepted("o2")]
+            assert!(
+                matches!(&late[1], OrderEvent::Expired { internal_order_id, .. } if internal_order_id.as_str() == "d")
             );
         }
         assert_eq!(
             events(
                 &mut orders,
-                update(cloid(1), 77, "canceled", "0.003", "0.003")
+                update(cloid(1), 80, "canceled", "0.003", "0.003")
             ),
-            vec![cancel_accepted("o1")]
+            vec![cancel_accepted("b")]
+        );
+        assert!(!orders.has_open_orders());
+    }
+}
+
+#[test]
+fn only_a_cancel_requested_before_the_terminal_update_follows_the_survivor() {
+    for early in [false, true] {
+        let mut orders = orders();
+        let sent = three_modifies(&mut orders);
+        for (i, oid) in [(1, 78), (2, 79), (0, 80)] {
+            events(
+                &mut orders,
+                reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+            );
+        }
+        for oid in [77, 78] {
+            events(
+                &mut orders,
+                update(cloid(1), oid, "canceled", "0.003", "0.003"),
+            );
+        }
+        let cancel_d = early.then(|| {
+            assert_eq!(orders.cancel(&cancel("d", Side::Buy)), CancelAction::Queued);
+            posts(&mut orders).remove(0)
+        });
+        events(
+            &mut orders,
+            update(cloid(1), 79, "canceled", "0.003", "0.002"),
+        );
+        if let Some(post) = cancel_d {
+            // The original cancel is still in flight for the shared cloid.
+            assert!(posts(&mut orders).is_empty());
+            let denied = events(&mut orders, reply(&post, json!([{"error":"Rate limited"}])));
+            assert!(
+                matches!(denied.as_slice(), [OrderEvent::CancelRejected {internal_order_id, reason: RejectReason::RateLimited(_), ..}] if internal_order_id.as_str()=="b")
+            );
+        } else {
+            assert_eq!(
+                orders.cancel(&cancel("d", Side::Buy)),
+                CancelAction::Deferred
+            );
+            assert!(posts(&mut orders).is_empty());
+        }
+        orders.replace(&replace("b", "e", 60_004.), NOW).unwrap();
+        let post = posts(&mut orders).remove(0);
+        let rollback = events(&mut orders, modify_error(&post, "rate limited"));
+        assert!(rollback.iter().any(|event| matches!(event, OrderEvent::CancelRejected {internal_order_id,..} if internal_order_id.as_str()=="b")));
+        assert!(posts(&mut orders).is_empty());
+    }
+}
+
+#[test]
+fn one_shared_cancel_covers_the_survivor_before_and_after_success() {
+    for timing in ["queued", "in flight", "accepted"] {
+        let mut orders = orders();
+        let sent = three_modifies(&mut orders);
+        for (i, oid) in [(1, 78), (2, 79), (0, 80)] {
+            events(
+                &mut orders,
+                reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+            );
+        }
+        for oid in [77, 78] {
+            events(
+                &mut orders,
+                update(cloid(1), oid, "canceled", "0.003", "0.003"),
+            );
+        }
+        assert_eq!(orders.cancel(&cancel("d", Side::Buy)), CancelAction::Queued);
+        let mut sent = Vec::new();
+        if timing != "queued" {
+            sent.extend(posts(&mut orders));
+        }
+        if timing == "accepted" {
+            events(&mut orders, reply(&sent[0], json!(["success"])));
+        }
+        // D remains tracked for its partial fill while B is the survivor.
+        events(
+            &mut orders,
+            update(cloid(1), 79, "canceled", "0.003", "0.002"),
+        );
+        sent.extend(posts(&mut orders));
+        assert_eq!(sent.len(), 1, "{timing}");
+        assert_eq!(
+            action(&sent[0])["cancels"].as_array().unwrap().len(),
+            1,
+            "{timing}"
+        );
+        if timing != "accepted" {
+            events(&mut orders, reply(&sent[0], json!(["success"])));
+        }
+        assert!(posts(&mut orders).is_empty());
+        assert_eq!(
+            events(
+                &mut orders,
+                update(cloid(1), 80, "canceled", "0.003", "0.003")
+            ),
+            vec![cancel_accepted("b")]
+        );
+        events(
+            &mut orders,
+            fills(vec![fill_json(79, 1, "B", "0.001", false)]),
+        );
+        assert!(!orders.has_open_orders());
+    }
+}
+
+#[test]
+fn queued_shared_cancel_does_not_wait_for_the_survivor_ack() {
+    for remaining in ["0.003", "0.002"] {
+        let mut orders = orders();
+        let sent = three_modifies(&mut orders);
+        for (i, oid) in [(1, 78), (2, 79)] {
+            events(
+                &mut orders,
+                reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+            );
+        }
+        // B's reply is outstanding. Fill every other post slot.
+        let mut padding = Vec::new();
+        for i in 1..MAX_POSTS_IN_FLIGHT {
+            orders
+                .submit(&submit(&format!("pad-{i}"), Side::Buy, 59_000., 0.001), NOW)
+                .unwrap();
+            padding.extend(posts(&mut orders));
+        }
+        assert_eq!(orders.cancel(&cancel("d", Side::Buy)), CancelAction::Queued);
+        assert!(posts(&mut orders).is_empty());
+        for oid in [77, 78, 79] {
+            events(
+                &mut orders,
+                update(
+                    cloid(1),
+                    oid,
+                    "canceled",
+                    "0.003",
+                    if oid == 79 { remaining } else { "0.003" },
+                ),
+            );
+        }
+        assert!(orders.is_queued(&"d".into()));
+        events(
+            &mut orders,
+            reply(&padding[0], json!([{"resting":{"oid":1000}}])),
+        );
+        let cancels = orders.take_posts(NOW).unwrap();
+        assert_eq!(cancels.len(), 1);
+        assert!(!orders.is_queued(&"d".into()));
+        assert_eq!(
+            cancels[0].requests,
+            [monte_core::InternalOrderId::from("d")]
+        );
+        let cancel_post = serde_json::from_str(&cancels[0].text).unwrap();
+        assert_eq!(
+            action(&cancel_post)["cancels"][0]["cloid"],
+            cloid_text(cloid(1))
+        );
+        assert!(
+            events(
+                &mut orders,
+                reply(&cancel_post, json!([{"error":"Rate limited"}]))
+            )
+            .is_empty()
+        );
+        let result = events(
+            &mut orders,
+            reply(&sent[0], json!([{"resting":{"oid":80}}])),
+        );
+        assert!(
+            matches!(result.as_slice(), [OrderEvent::Accepted { .. }, OrderEvent::CancelRejected {
+            internal_order_id, reason: RejectReason::RateLimited(_), ..
+        }] if internal_order_id.as_str() == "b")
+        );
+        assert!(posts(&mut orders).is_empty());
+    }
+}
+
+#[test]
+fn shared_cancel_refusal_waits_for_the_surviving_modify_reply() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    for (i, oid) in [(1, 78), (2, 79)] {
+        events(
+            &mut orders,
+            reply(&sent[i], json!([{"resting":{"oid":oid}}])),
         );
     }
+    assert_eq!(orders.cancel(&cancel("d", Side::Buy)), CancelAction::Queued);
+    let post = posts(&mut orders).remove(0);
+    for oid in [77, 78, 79] {
+        events(
+            &mut orders,
+            update(cloid(1), oid, "canceled", "0.003", "0.003"),
+        );
+    }
+    assert!(events(&mut orders, reply(&post, json!([{"error":"Rate limited"}]))).is_empty());
+    let result = events(
+        &mut orders,
+        reply(&sent[0], json!([{"resting":{"oid":80}}])),
+    );
+    assert!(
+        matches!(result.as_slice(), [OrderEvent::Accepted { .. }, OrderEvent::CancelRejected {
+        internal_order_id, reason: RejectReason::RateLimited(_), ..
+    }] if internal_order_id.as_str() == "b")
+    );
+    assert!(posts(&mut orders).is_empty());
+    assert_eq!(orders.cancel(&cancel("b", Side::Buy)), CancelAction::Queued);
+    assert_eq!(posts(&mut orders).len(), 1);
+}
+
+#[test]
+fn late_cancel_error_cannot_restore_a_version_waiting_for_fills() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+    let post = posts(&mut orders).remove(0);
+    events(&mut orders, reply(&post, json!([{"resting":{"oid":78}}])));
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
+    assert_eq!(orders.cancel(&cancel("b", Side::Buy)), CancelAction::Queued);
+    let cancel_post = posts(&mut orders).remove(0);
+    let pending = events(
+        &mut orders,
+        update(cloid(1), 78, "canceled", "0.003", "0.002"),
+    );
+    assert!(matches!(
+        pending.as_slice(),
+        [OrderEvent::CancelRejected {
+            reason: RejectReason::ModifyFillPending,
+            ..
+        }]
+    ));
+    assert!(
+        events(
+            &mut orders,
+            reply(&cancel_post, json!([{"error":"rate limited"}]))
+        )
+        .is_empty()
+    );
+    let late = events(
+        &mut orders,
+        fills(vec![fill_json(78, 1, "B", "0.001", false)]),
+    );
+    assert_eq!(late[1], cancel_accepted("b"));
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn recovery_cannot_lose_an_observed_modify_missing_from_history() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+    posts(&mut orders);
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
+    events(&mut orders, update(cloid(1), 78, "open", "0.003", "0.003"));
+    orders.lose_connection(NOW);
+    orders.settle_history(&json!([]), NOW).unwrap();
+    assert!(orders.unsettled_orders().contains(&cloid_text(cloid(1))));
+    assert!(orders.has_open_orders());
+}
+
+#[test]
+fn recovery_applies_a_parked_cancellation_when_history_only_shows_open() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+    posts(&mut orders);
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
+    // The socket delivered B's terminal update before its post reply.
+    assert!(
+        events(
+            &mut orders,
+            update(cloid(1), 78, "canceled", "0.003", "0.002")
+        )
+        .is_empty()
+    );
+    orders.lose_connection(NOW);
+    let mut open = update(cloid(1), 78, "open", "0.003", "0.003")["data"][0].clone();
+    open["order"]["limitPx"] = json!("60001");
+    let recovered = orders.settle_history(&json!([open]), NOW).unwrap();
+    assert!(matches!(recovered[0].event, OrderEvent::Accepted { .. }));
+    assert!(
+        orders
+            .settle(&json!({"status":"unknownOid"}), NOW)
+            .unwrap()
+            .is_empty()
+    );
+    let late = orders
+        .apply_fills(&[fill_json(78, 1, "B", "0.001", false)], NOW)
+        .unwrap();
+    assert_eq!(late.len(), 2);
+    assert!(
+        matches!(&late[0].event, OrderEvent::Filled { internal_order_id, .. } if internal_order_id.as_str() == "b")
+    );
+    assert!(
+        matches!(&late[1].event, OrderEvent::Expired { internal_order_id, .. } if internal_order_id.as_str() == "b")
+    );
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn history_preserves_open_time_alongside_terminal_state() {
+    for reverse in [false, true] {
+        let mut orders = orders();
+        resting(&mut orders, "a", 0.003, 77);
+        orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+        posts(&mut orders);
+        events(
+            &mut orders,
+            update(cloid(1), 77, "canceled", "0.003", "0.003"),
+        );
+        orders.take_venue_times();
+        events(
+            &mut orders,
+            fills(vec![fill_json(78, 1, "B", "0.001", false)]),
+        );
+        orders.lose_connection(NOW);
+        let row = |status: &str, remaining: &str, ms: u64| {
+            let mut row = update(cloid(1), 78, status, "0.003", remaining)["data"][0].clone();
+            row["order"]["limitPx"] = json!("60001");
+            row["statusTimestamp"] = json!(ms);
+            row
+        };
+        let mut rows = [row("open", "0.003", 1000), row("canceled", "0.002", 2000)];
+        if reverse {
+            rows.reverse();
+        }
+        let recovered = orders.settle_history(&json!(rows), NOW).unwrap();
+        assert!(matches!(recovered[1].event, OrderEvent::Filled { .. }));
+        assert!(matches!(
+            recovered[2].event,
+            OrderEvent::Expired {
+                timestamp: 2_000_000_000,
+                ..
+            }
+        ));
+        assert_eq!(
+            orders.take_venue_times(),
+            [VenueTime {
+                internal_order_id: "b".into(),
+                venue_ts: Some(1_000_000_000)
+            }]
+        );
+        assert!(!orders.has_open_orders());
+    }
+}
+
+#[test]
+fn missing_modify_reply_stays_due_despite_traffic_and_recovers_parked_fill() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+    posts(&mut orders);
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
+    events(&mut orders, update(cloid(1), 78, "open", "0.003", "0.003"));
+    assert!(
+        events(
+            &mut orders,
+            fills(vec![fill_json(78, 1, "B", "0.001", false)])
+        )
+        .is_empty()
+    );
+    orders
+        .on_text(r#"{"channel":"pong"}"#, NOW + 10_000_000_000)
+        .unwrap();
+    assert_eq!(orders.oldest_post_sent(), Some(NOW));
+    orders.lose_connection(NOW + 15_000_000_000);
+    assert_eq!(orders.oldest_post_sent(), None);
+    let row = |status: &str, remaining: &str| {
+        let mut row = update(cloid(1), 78, status, "0.003", remaining)["data"][0].clone();
+        row["order"]["limitPx"] = json!("60001");
+        row
+    };
+    let recovered = orders
+        .settle_history(
+            &json!([row("open", "0.003"), row("canceled", "0.002")]),
+            NOW + 16_000_000_000,
+        )
+        .unwrap();
+    assert_eq!(recovered.iter().filter(|e|matches!(&e.event,OrderEvent::Filled{internal_order_id,..} if internal_order_id.as_str()=="b")).count(),1);
+    assert!(
+        orders
+            .apply_fills(
+                &[fill_json(78, 1, "B", "0.001", false)],
+                NOW + 17_000_000_000
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn a_rate_limited_post_does_not_hide_a_retried_placement_rejection() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+    let post = posts(&mut orders).remove(0);
+    events(&mut orders, modify_error(&post, "Rate limited"));
+    orders.replace(&replace("a", "c", 60_001.), NOW).unwrap();
+    posts(&mut orders);
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
+    orders.lose_connection(NOW);
+    let mut row = update(cloid(1), 78, "badAloPxRejected", "0.003", "0.003")["data"][0].clone();
+    row["order"]["limitPx"] = json!("60001");
+    let recovered = orders.settle_history(&json!([row]), NOW).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert!(matches!(&recovered[0].event, OrderEvent::Rejected {
+        internal_order_id, reason: RejectReason::PostOnlyWouldCross(_), ..
+    } if internal_order_id.as_str() == "c"));
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn recovery_does_not_assign_an_already_rejected_modify_to_an_identical_order() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    let mut sent = vec![];
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+    ] {
+        orders.replace(&replace(old, new, price), NOW).unwrap();
+        sent.extend(posts(&mut orders));
+    }
+    // D failed after canceling C. Its error did not include its oid.
+    events(
+        &mut orders,
+        reply(&sent[1], json!([{"resting":{"oid":79}}])),
+    );
+    events(
+        &mut orders,
+        modify_error(
+            &sent[2],
+            "Error placing new order during modify: badAloPxRejected",
+        ),
+    );
+    for oid in [77, 79] {
+        events(
+            &mut orders,
+            update(cloid(1), oid, "canceled", "0.003", "0.003"),
+        );
+    }
+    events(&mut orders, update(cloid(1), 78, "open", "0.003", "0.003"));
+    events(
+        &mut orders,
+        fills(vec![fill_json(78, 1, "B", "0.001", false)]),
+    );
+    orders.lose_connection(NOW);
+    let row = |oid, status: &str, remaining: &str| {
+        let mut row = update(cloid(1), oid, status, "0.003", remaining)["data"][0].clone();
+        row["order"]["limitPx"] = json!("60001");
+        row
+    };
+    let rejected = row(80, "badAloPxRejected", "0.003");
+    assert!(
+        orders
+            .settle_history(&json!([rejected]), NOW)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(orders.has_open_orders());
+    let settled = orders
+        .settle_history(&json!([rejected, row(78, "canceled", "0.002")]), NOW)
+        .unwrap();
+    assert!(
+        matches!(&settled[1].event, OrderEvent::Filled {internal_order_id,..} if internal_order_id.as_str() == "b")
+    );
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn recovery_does_not_guess_between_identical_unanswered_modifies() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+    ] {
+        orders.replace(&replace(old, new, price), NOW).unwrap();
+        posts(&mut orders);
+    }
+    orders.lose_connection(NOW);
+    let mut history = vec![];
+    for (oid, price, remaining) in [
+        (80, "60001", "0.002"),
+        (79, "60002", "0.003"),
+        (78, "60001", "0.003"),
+    ] {
+        let mut row = update(cloid(1), oid, "canceled", "0.003", remaining)["data"][0].clone();
+        row["order"]["limitPx"] = json!(price);
+        history.push(row);
+    }
+    let result = orders.settle_history(&json!(history), NOW);
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("ambiguous Hyperliquid modify history")
+    );
+    assert_eq!(orders.status_queries(), (vec![json!(77)], true));
+}
+
+#[test]
+fn recovery_deduplicates_shared_cloids_and_identifies_unanswered_modifies() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    events(
+        &mut orders,
+        reply(&sent[1], json!([{"resting":{"oid":78}}])),
+    );
+    orders.lose_connection(NOW);
+    let cancels = orders.cancel_all_posts(NOW).unwrap();
+    let post: Value = serde_json::from_str(&cancels[0].1).unwrap();
+    assert_eq!(
+        action(&post)["cancels"],
+        json!([{"asset":0,"cloid":cloid_text(cloid(1))}])
+    );
+    assert_eq!(orders.status_queries(), (vec![json!(77), json!(78)], true));
+
+    let mut history = vec![];
+    for (oid, price) in [(80, "60001.0"), (79, "60003")] {
+        let mut row = update(cloid(1), oid, "canceled", "0.003", "0.003")["data"][0].clone();
+        row["order"]["limitPx"] = json!(price);
+        history.push(row);
+    }
+    let recovered = orders.settle_history(&json!(history), NOW).unwrap();
+    let accepted: Vec<_> = recovered
+        .iter()
+        .filter_map(|event| match &event.event {
+            OrderEvent::Accepted {
+                internal_order_id,
+                venue_order_id,
+                ..
+            } => Some((internal_order_id.to_string(), venue_order_id.to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            ("d".to_owned(), "79".to_owned()),
+            ("b".to_owned(), "80".to_owned())
+        ]
+    );
+    assert_eq!(orders.status_queries(), (vec![json!(77), json!(78)], false));
+    for oid in [77, 78] {
+        let row = update(cloid(1), oid, "canceled", "0.003", "0.003");
+        orders
+            .settle(&json!({"status":"order","order":row["data"][0]}), NOW)
+            .unwrap();
+    }
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn late_fill_and_explicit_cancel_follow_their_own_oids() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    assert_eq!(orders.cancel(&cancel("d", Side::Buy)), CancelAction::Queued);
+    assert_eq!(
+        action(&posts(&mut orders)[0])["cancels"][0]["cloid"],
+        cloid_text(cloid(1))
+    );
+    assert!(
+        events(
+            &mut orders,
+            fills(vec![fill_json(78, 1, "B", "0.001", false)])
+        )
+        .is_empty()
+    );
+    let mut seen = vec![];
+    for (i, oid) in [(2, 79), (0, 80), (1, 78)] {
+        seen.extend(events(
+            &mut orders,
+            reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+        ));
+    }
+    for oid in [79, 77, 78, 80] {
+        seen.extend(events(
+            &mut orders,
+            update(
+                cloid(1),
+                oid,
+                "canceled",
+                "0.003",
+                if oid == 78 { "0.002" } else { "0.003" },
+            ),
+        ));
+    }
+    assert!(seen.iter().any(
+        |e| matches!(e,OrderEvent::Filled{internal_order_id,..} if internal_order_id.as_str()=="c")
+    ));
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, OrderEvent::CancelRejected { .. }))
+    );
+    assert!(!orders.has_open_orders());
+}
+
+/// While `in_flight` is full, a queued modify sits in `queued_modifies` with
+/// `placement_sent == false`; attempting to chain another modify onto its
+/// unsent child is refused locally so the queue cannot grow into a chain.
+#[test]
+fn chained_modifies_while_in_flight_full_are_refused() {
+    let mut orders = orders();
+    resting(&mut orders, "o1", 0.003, 77);
+
+    // Fill all MAX_POSTS_IN_FLIGHT slots with unacknowledged placements.
+    let mut in_flight_posts = Vec::new();
+    for i in 0..MAX_POSTS_IN_FLIGHT {
+        orders
+            .submit(&submit(&format!("pad-{i}"), Side::Buy, 59_000.0, 0.001), NOW)
+            .unwrap();
+        let sent = posts(&mut orders);
+        assert_eq!(sent.len(), 1);
+        in_flight_posts.push(sent.into_iter().next().unwrap());
+    }
+
+    // Queue a valid modify on resting o1: stays queued because in_flight is full.
+    orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
+    assert!(posts(&mut orders).is_empty());
+    assert!(orders.is_queued(&"o2".into()));
+
+    // Attempting to chain o2 -> o3 (or more) while o2 is unsent is refused.
+    assert!(matches!(
+        orders.replace(&replace("o2", "o3", 60_002.0), NOW),
+        Err(RejectReason::OrderNotLive(_))
+    ));
+    assert!(!orders.is_queued(&"o3".into()));
+
+    // Free one in-flight slot: only the single queued modify o1 -> o2 goes out.
+    events(
+        &mut orders,
+        reply(&in_flight_posts[0], json!([{"resting": {"oid": 1000}}])),
+    );
+    let sent = posts(&mut orders);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(action(&sent[0])["type"], "batchModify");
+    assert_eq!(action(&sent[0])["modifies"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        action(&sent[0])["modifies"][0]["oid"],
+        cloid_text(cloid(1))
+    );
+}
+
+/// Signed `order`, `batchModify`, `cancelByCloid`, and `cancel_all_posts`
+/// batches are chunked to at most `MAX_BATCH_SIZE` entries per signed action
+/// so a single post can never exceed Hyperliquid's per-action weight limit of
+/// 200, and any chunks past `MAX_POSTS_IN_FLIGHT` remain queued for the next
+/// flush.
+#[test]
+fn batches_are_chunked_to_max_batch_size() {
+    let total = MAX_BATCH_SIZE * 2 + 5;
+    let mut orders = orders();
+
+    // 1. Place `total` ALO orders in one flush -> chunked into [50, 50, 5].
+    for i in 0..total {
+        orders
+            .submit(&submit(&format!("p-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+    }
+    let place_posts = posts(&mut orders);
+    let place_sizes: Vec<usize> = place_posts
+        .iter()
+        .map(|p| {
+            assert_eq!(action(p)["type"], "order");
+            action(p)["orders"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(place_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+    assert!(!orders.has_queued());
+
+    // Acknowledge all `total` placements.
+    let mut oid = 1_000u64;
+    for post in &place_posts {
+        let count = action(post)["orders"].as_array().unwrap().len();
+        let statuses: Vec<Value> = (0..count)
+            .map(|_| {
+                let id = oid;
+                oid += 1;
+                json!({"resting": {"oid": id}})
+            })
+            .collect();
+        events(&mut orders, reply(post, Value::Array(statuses)));
+    }
+
+    // 2. Queue `total` independent modifies -> chunked into [50, 50, 5].
+    for i in 0..total {
+        orders
+            .replace(
+                &replace(&format!("p-{i}"), &format!("m-{i}"), 60_001.0),
+                NOW,
+            )
+            .unwrap();
+    }
+    let modify_posts = posts(&mut orders);
+    let modify_sizes: Vec<usize> = modify_posts
+        .iter()
+        .map(|p| {
+            assert_eq!(action(p)["type"], "batchModify");
+            action(p)["modifies"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(modify_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+    assert!(!orders.has_queued());
+
+    // Acknowledge all `total` modifies and cancel their parents.
+    for post in &modify_posts {
+        let count = action(post)["modifies"].as_array().unwrap().len();
+        let statuses: Vec<Value> = (0..count)
+            .map(|_| {
+                let id = oid;
+                oid += 1;
+                json!({"resting": {"oid": id}})
+            })
+            .collect();
+        events(&mut orders, reply(post, Value::Array(statuses)));
+    }
+    for i in 0..total {
+        events(
+            &mut orders,
+            update(cloid((i + 1) as u64), 1_000 + i as u64, "canceled", "0.001", "0.001"),
+        );
+    }
+
+    // 3. `cancel_all_posts` also chunks all `total` open orders into [50, 50, 5].
+    let cancel_all = orders.cancel_all_posts(NOW).unwrap();
+    let cancel_all_sizes: Vec<usize> = cancel_all
+        .iter()
+        .map(|(_, text, _)| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(action(&v)["type"], "cancelByCloid");
+            action(&v)["cancels"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(cancel_all_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+
+    // 4. Queue `total` cancels -> chunked into [50, 50, 5].
+    for i in 0..total {
+        assert_eq!(
+            orders.cancel(&cancel(&format!("m-{i}"), Side::Buy)),
+            CancelAction::Queued
+        );
+    }
+    let cancel_posts = posts(&mut orders);
+    let cancel_sizes: Vec<usize> = cancel_posts
+        .iter()
+        .map(|p| {
+            assert_eq!(action(p)["type"], "cancelByCloid");
+            action(p)["cancels"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(cancel_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+    assert!(!orders.has_queued());
+
+    // 5. Spillover past `MAX_POSTS_IN_FLIGHT`: fill in_flight to
+    // `MAX_POSTS_IN_FLIGHT - 1`, then queue `total` places (3 chunks). Only 1
+    // chunk flushes immediately; the remaining 2 chunks stay queued until an
+    // in-flight slot frees up.
+    let mut spillover = self::orders();
+    let mut filler_posts = Vec::new();
+    for i in 0..(MAX_POSTS_IN_FLIGHT - 1) {
+        spillover
+            .submit(&submit(&format!("f-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+        let flushed = posts(&mut spillover);
+        assert_eq!(flushed.len(), 1);
+        filler_posts.push(flushed.into_iter().next().unwrap());
+    }
+    for i in 0..total {
+        spillover
+            .submit(&submit(&format!("s-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+    }
+    let first_chunk = posts(&mut spillover);
+    assert_eq!(first_chunk.len(), 1);
+    assert_eq!(
+        action(&first_chunk[0])["orders"].as_array().unwrap().len(),
+        MAX_BATCH_SIZE
+    );
+    assert!(
+        spillover.has_queued(),
+        "remaining chunks must stay queued while in_flight is full"
+    );
+
+    // Free two in-flight slots and confirm the remaining [50, 5] chunks flush.
+    for (i, post) in filler_posts.iter().take(2).enumerate() {
+        events(
+            &mut spillover,
+            reply(post, json!([{"resting": {"oid": 9_000 + i}}])),
+        );
+    }
+    let remaining_chunks = posts(&mut spillover);
+    let remaining_sizes: Vec<usize> = remaining_chunks
+        .iter()
+        .map(|p| action(p)["orders"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(remaining_sizes, vec![MAX_BATCH_SIZE, 5]);
+    assert!(!spillover.has_queued());
 }
 
 /// What a replace cannot do is refused before anything is sent, and a refusal
@@ -545,7 +1543,9 @@ fn orders_take_text(orders: &mut HyperliquidOrders, id: &str) -> String {
     orders
         .submit(&submit(id, Side::Buy, 60_000.0, 0.001), NOW)
         .unwrap();
-    orders.take_posts(NOW).unwrap().remove(0).text
+    let post = orders.take_posts(NOW).unwrap().remove(0);
+    orders.mark_sending(post.id);
+    post.text
 }
 
 #[test]
@@ -733,15 +1733,18 @@ fn a_cancel_of_an_unsent_modify_child_cancels_locally_and_preserves_parent_cance
         cloid_text(cloid(1))
     );
 
-    // Case 2: unsent parent o1, queued modify o1 -> o2, then cancel o2.
+    // Case 2: unsent parent o1 cannot be replaced; cancelling o1 cancels it locally.
     let mut orders = self::orders();
     orders
         .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
         .unwrap();
-    orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
+    assert!(matches!(
+        orders.replace(&replace("o1", "o2", 60_001.0), NOW),
+        Err(RejectReason::OrderNotLive(_))
+    ));
     assert_eq!(
-        orders.cancel(&cancel("o2", Side::Buy)),
-        CancelAction::CancelledLocally(vec!["o2".into(), "o1".into()])
+        orders.cancel(&cancel("o1", Side::Buy)),
+        CancelAction::CancelledLocally(vec!["o1".into()])
     );
     assert!(!orders.has_queued());
     assert!(!orders.has_open_orders());
@@ -1197,6 +2200,50 @@ fn the_open_update_brings_the_accepts_venue_time() {
     assert_eq!(orders.next_accept_due(), None);
 }
 
+#[test]
+fn a_buffered_open_supplies_the_accept_time_before_parked_fills() {
+    for size in ["0.001", "0.003"] {
+        for recovery in [false, true] {
+            let mut orders = orders();
+            resting(&mut orders, "a", 0.003, 77);
+            orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+            let post = posts(&mut orders).remove(0);
+            events(
+                &mut orders,
+                update(cloid(1), 77, "canceled", "0.003", "0.003"),
+            );
+            orders.take_venue_times();
+            assert!(events(&mut orders, update(cloid(1), 78, "open", "0.003", "0.003")).is_empty());
+            assert!(
+                events(&mut orders, fills(vec![fill_json(78, 1, "B", size, false)])).is_empty()
+            );
+            let result = if recovery {
+                orders.lose_connection(NOW);
+                let (status, remaining) = if size == "0.003" {
+                    ("filled", "0")
+                } else {
+                    ("canceled", "0.002")
+                };
+                let mut row = update(cloid(1), 78, status, "0.003", remaining)["data"][0].clone();
+                row["order"]["limitPx"] = json!("60001");
+                orders.settle_history(&json!([row]), NOW).unwrap()
+            } else {
+                venue_events(&mut orders, reply(&post, json!([{"resting":{"oid":78}}])))
+            };
+            assert!(matches!(result[0].event, OrderEvent::Accepted { .. }));
+            assert!(matches!(result[1].event, OrderEvent::Filled { .. }));
+            assert_eq!(
+                orders.take_venue_times(),
+                [VenueTime {
+                    internal_order_id: "b".into(),
+                    venue_ts: Some(1_790_000_000_500_000_000),
+                }]
+            );
+            assert_eq!(orders.next_accept_due(), None);
+        }
+    }
+}
+
 /// An accept whose `open` update has not come gets no venue time: once
 /// something else about the order is reported, or `ACCEPT_WAIT_NS` after
 /// its reply.
@@ -1361,7 +2408,9 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
             if internal_order_id.as_str() == "o3" && reason.kind() == RejectKind::UnknownOutcome
     ));
     assert_eq!(orders.open_orders(), vec![cloid(1), cloid(2)]);
-    let (_, cancel_all) = orders.cancel_all_post(NOW).unwrap().unwrap();
+    let mut cancel_all_posts = orders.cancel_all_posts(NOW).unwrap();
+    assert_eq!(cancel_all_posts.len(), 1);
+    let (_, cancel_all, _) = cancel_all_posts.remove(0);
     let cancel_all: Value = serde_json::from_str(&cancel_all).unwrap();
     assert_eq!(action(&cancel_all)["cancels"].as_array().unwrap().len(), 2);
     assert_eq!(orders.oldest_open_ms(), Some(NOW / 1_000_000));
@@ -1383,28 +2432,30 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
         settled.as_slice(),
         [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 0.002
     ));
-    // o2 was never acknowledged, and the venue does not know it: lost.
+    // An unknown lookup leaves o2 attributable to a later update.
     assert!(
         orders
             .settle(&json!({"status": "unknownOid"}), NOW)
             .unwrap()
             .is_empty()
     );
-    assert!(matches!(
-        orders.lose(cloid(2), NOW).unwrap(),
-        OrderEvent::Rejected { internal_order_id, .. } if internal_order_id.as_str() == "o2"
-    ));
-    assert!(!orders.has_open_orders());
+    assert_eq!(orders.open_orders(), vec![cloid(2)]);
+    let late = events(&mut orders, update(cloid(2), 78, "open", "0.001", "0.001"));
+    assert!(matches!(late.as_slice(), [OrderEvent::Accepted { .. }]));
     assert_eq!(orders.position(), 200);
     assert!(orders.check_settled_fills().is_ok());
 }
 
 #[test]
 fn an_acknowledged_order_cannot_be_written_off() {
-    let mut orders = orders();
-    resting(&mut orders, "o1", 0.003, 77);
-    orders.lose_connection(NOW);
-    assert!(orders.lose(cloid(1), NOW).is_err());
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    socket.close();
+    socket.expect("cancelByCloid");
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains(&cloid_text(key)), "{error}");
+    assert!(venue.poll().is_empty());
 }
 
 #[test]
@@ -1441,6 +2492,14 @@ struct MockSocket {
 
 impl MockSocket {
     fn start() -> Self {
+        Self::with_cancel_error(None)
+    }
+
+    fn missing_order() -> Self {
+        Self::with_cancel_error(Some("Order was never placed, already canceled, or filled."))
+    }
+
+    fn with_cancel_error(cancel_error: Option<&'static str>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1466,6 +2525,7 @@ impl MockSocket {
                         from_test,
                         refusals.clone(),
                         held.clone(),
+                        cancel_error,
                     ));
                 }
             });
@@ -1514,7 +2574,10 @@ impl MockSocket {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let message = self.received.recv_timeout(left).ok()?;
-            if action(&message)["type"] == kind || message["subscription"]["type"] == kind {
+            if action(&message)["type"] == kind
+                || message["subscription"]["type"] == kind
+                || message["method"] == kind
+            {
                 return Some(message);
             }
         }
@@ -1527,6 +2590,7 @@ async fn serve(
     mut from_test: tokio::sync::mpsc::UnboundedReceiver<Option<Value>>,
     refused_cancels: Arc<AtomicUsize>,
     mut held: tokio::sync::watch::Receiver<bool>,
+    cancel_error: Option<&'static str>,
 ) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -1557,7 +2621,13 @@ async fn serve(
                     }
                     "post" if action(&request)["type"] == "cancelByCloid" => {
                         let count = action(&request)["cancels"].as_array().unwrap().len();
-                        Some(reply(&request, json!(vec!["success"; count])))
+                        let mut statuses = vec![json!("success"); count];
+                        if let Some(error) = cancel_error {
+                            statuses[0] = json!({"error": error});
+                        }
+                        let mut response = reply(&request, Value::Array(statuses));
+                        response["data"]["response"]["payload"]["response"]["type"] = json!("cancel");
+                        Some(response)
                     }
                     _ => None,
                 };
@@ -1595,6 +2665,7 @@ struct MockApi {
     url: String,
     replies: Arc<Mutex<HashMap<String, VecDeque<Value>>>>,
     route_counts: Arc<Mutex<HashMap<String, usize>>>,
+    fill_starts: Arc<Mutex<Vec<u64>>>,
     held_route: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     actions: std_mpsc::Receiver<Value>,
 }
@@ -1608,6 +2679,8 @@ impl MockApi {
         let shared = replies.clone();
         let route_counts = Arc::new(Mutex::new(HashMap::new()));
         let shared_counts = route_counts.clone();
+        let fill_starts = Arc::new(Mutex::new(Vec::new()));
+        let shared_starts = fill_starts.clone();
         let held_route = Arc::new((Mutex::new(None::<String>), std::sync::Condvar::new()));
         let shared_held = held_route.clone();
         let (actions_tx, actions) = std_mpsc::channel();
@@ -1641,7 +2714,17 @@ impl MockApi {
                 } else {
                     body["type"].as_str().unwrap_or_default().to_owned()
                 };
-                *shared_counts.lock().unwrap().entry(route.clone()).or_insert(0) += 1;
+                if route == "userFillsByTime" {
+                    shared_starts
+                        .lock()
+                        .unwrap()
+                        .push(body["startTime"].as_u64().unwrap());
+                }
+                *shared_counts
+                    .lock()
+                    .unwrap()
+                    .entry(route.clone())
+                    .or_insert(0) += 1;
                 {
                     let (lock, cvar) = &*shared_held;
                     let mut held = lock.lock().unwrap();
@@ -1662,6 +2745,9 @@ impl MockApi {
                         })
                 };
                 let (status, body) = match reply {
+                    Some(body) if body == "mock-429" => {
+                        ("429 Too Many Requests", "null".to_owned())
+                    }
                     Some(body) => ("200 OK", body.to_string()),
                     None => ("404 Not Found", format!("\"no reply for {route}\"")),
                 };
@@ -1676,6 +2762,7 @@ impl MockApi {
             url,
             replies,
             route_counts,
+            fill_starts,
             held_route,
             actions,
         };
@@ -1820,7 +2907,6 @@ fn wait_for(
 fn wait_unhealthy(venue: &mut impl ExecutionVenue) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        venue.poll();
         if let Err(error) = venue.check_health() {
             return error.to_string();
         }
@@ -1892,7 +2978,7 @@ fn the_live_venue_starts_trades_and_replaces() {
     let modify = socket.expect("batchModify");
     assert_eq!(action(&modify)["modifies"][0]["oid"], first_cloid);
     assert_eq!(action(&modify)["modifies"][0]["order"]["p"], "60001");
-    assert_ne!(action(&modify)["modifies"][0]["order"]["c"], first_cloid);
+    assert_eq!(action(&modify)["modifies"][0]["order"]["c"], first_cloid);
 }
 
 #[test]
@@ -2118,6 +3204,77 @@ fn a_refused_cancel_all_is_sent_again() {
     assert!(venue.check_health().is_ok());
 }
 
+/// An order status read can use the whole settlement budget. The first
+/// position read then gets a 429, but a later read verifies the partial fill.
+#[test]
+fn slow_settlement_leaves_time_for_position_retry() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    api.expect_action("scheduleCancel");
+    let reads = api.route_count("clearinghouseState");
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.replies(
+        "clearinghouseState",
+        vec![
+            json!("mock-429"),
+            json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.001"}}]}),
+        ],
+    );
+    let hold = api.hold_route("orderStatus");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count("orderStatus") == 0 {
+        assert!(Instant::now() < deadline, "no order status read");
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(320));
+    drop(hold);
+    // Recovery only re-arms after confirming the position.
+    api.expect_action("scheduleCancel");
+    assert_eq!(api.route_count("clearinghouseState"), reads + 2);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn position_throttle_does_not_skip_a_pending_sweep() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    api.expect_action("scheduleCancel");
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    let position = json!({"assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]});
+    let reads = api.route_count("clearinghouseState");
+    api.replies("clearinghouseState", vec![json!("mock-429"), position]);
+    let snapshots = api.route_count("openOrders");
+    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    socket.close();
+    api.expect_action("cancel");
+    api.expect_action("scheduleCancel");
+    // Cancel on the throttled pass, then recheck the book after confirmation.
+    assert_eq!(api.route_count("clearinghouseState") - reads, 2);
+    assert_eq!(api.route_count("openOrders") - snapshots, 2);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn persistent_position_rate_limit_still_stops_recovery() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(150)).unwrap();
+    let reads = api.route_count("clearinghouseState");
+    api.reply("clearinghouseState", json!("mock-429"));
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("cannot confirm the Hyperliquid position"), "{error}");
+    assert!(error.contains("429"), "{error}");
+    let attempts = api.route_count("clearinghouseState") - reads;
+    assert!((2..=5).contains(&attempts), "{attempts} position reads");
+}
+
 /// A position the counted fills do not add up to means a fill went missing,
 /// so recovery gives up, and the venue stops as it would on any fatal,
 /// cancelling everything resting on the coin over REST.
@@ -2147,6 +3304,89 @@ fn a_position_the_fills_do_not_explain_stops_the_venue() {
             .submit(submit("o4", Side::Buy, 60_000.0, 0.001))
             .is_err()
     );
+}
+
+/// Two pipelined replaces queued back-to-back in the worker channel flush the
+/// first modify before applying the second, so the second does not locally
+/// reject its own unsent parent while in-flight capacity is available.
+#[test]
+fn back_to_back_pipelined_replaces_flush_parent_before_child() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, _o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(5));
+
+    venue.replace(replace("o1", "o2", 60_001.0)).unwrap();
+    venue.replace(replace("o2", "o3", 60_002.0)).unwrap();
+
+    let m1 = socket.expect("batchModify");
+    let m2 = socket.expect("batchModify");
+    assert_eq!(action(&m1)["modifies"].as_array().unwrap().len(), 1);
+    assert_eq!(action(&m2)["modifies"].as_array().unwrap().len(), 1);
+    let m1_new_cloid = action(&m1)["modifies"][0]["order"]["c"].as_str().unwrap();
+    let m2_old_cloid = action(&m2)["modifies"][0]["oid"].as_str().unwrap();
+    assert_eq!(
+        m1_new_cloid, m2_old_cloid,
+        "second batchModify must chain off the first modify's cloid"
+    );
+}
+
+/// A REST cancel sweep with more than `MAX_BATCH_SIZE` resting orders still
+/// sends subsequent chunks even when an earlier chunk reports an error.
+#[test]
+fn rest_cancel_oids_attempts_remaining_chunks_after_chunk_error() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.02"}}]}),
+    );
+    let total = MAX_BATCH_SIZE + 5;
+    let open: Vec<Value> = (1..=total as u64)
+        .map(|oid| {
+            json!({
+                "coin": "BTC",
+                "side": "B",
+                "limitPx": "60000.0",
+                "sz": "0.001",
+                "oid": oid,
+                "timestamp": 1,
+                "origSz": "0.001"
+            })
+        })
+        .collect();
+    api.reply("openOrders", Value::Array(open));
+    api.replies(
+        "exchange:cancel",
+        vec![
+            json!({
+                "status": "ok",
+                "response": {
+                    "type": "cancel",
+                    "data": {"statuses": [{"error": "temporary venue error"}]}
+                }
+            }),
+            json!({
+                "status": "ok",
+                "response": {
+                    "type": "cancel",
+                    "data": {"statuses": ["success"]}
+                }
+            }),
+        ],
+    );
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("position is 0.02"), "{error}");
+    let chunk1 = api.expect_action("cancel");
+    let chunk2 = api.expect_action("cancel");
+    assert_eq!(
+        chunk1["action"]["cancels"].as_array().unwrap().len(),
+        MAX_BATCH_SIZE
+    );
+    assert_eq!(chunk2["action"]["cancels"].as_array().unwrap().len(), 5);
 }
 
 /// A fill the strategy did not place stops the venue, which cancels its
@@ -2212,8 +3452,14 @@ fn every_request_is_timed_sent_or_not() {
     venue
         .submit(submit("r1", Side::Buy, 60_000.0, 0.001))
         .unwrap();
-    socket.expect("order");
+    let place = socket.expect("order");
     assert_eq!(wait_for_timings(&mut venue, 1), [("r1".to_owned(), true)]);
+    socket.send(reply(&place, json!([{"resting": {"oid": 77}}])));
+    wait_for(&mut venue, |events| {
+        events.iter().any(|event| {
+            matches!(event, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "r1")
+        })
+    });
     venue
         .replace(ReplaceOrderRequest {
             cancel: cancel("r1", Side::Buy),
@@ -2385,7 +3631,7 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
 }
 
 /// The live testnet takes our modifies: a replace cancels the old order and
-/// rests the new one under its own cloid, and a replace of a new order whose
+/// rests the new one under the same cloid, and a replace of a new order whose
 /// modify is unanswered still lands on it. Needs a funded testnet account's
 /// key in `HYPERLIQUID_TESTNET_KEY`. Run with
 /// `cargo test -p monte-venues -- --ignored hyperliquid_testnet_takes_our_modifies`.
@@ -2436,19 +3682,25 @@ fn hyperliquid_testnet_takes_our_modifies() {
         has(events, "accepted", "m2") && has(events, "canceled", "m1")
     });
 
-    // Pipelined: m3's modify names m2, then m4's names m3 before any answer.
+    // Both modifies must be accepted, whichever runs first.
     venue.replace(replace("m2", "m3", 20_002.0)).unwrap();
     venue.replace(replace("m3", "m4", 20_003.0)).unwrap();
+    let restored = |events: &[OrderEvent]| {
+        events.iter().any(|event| {
+            matches!(
+                event, OrderEvent::CancelRejected {
+                    internal_order_id, reason: RejectReason::ModifyOvertaken, ..
+                } if internal_order_id.as_str() == "m3"
+            )
+        })
+    };
     let pipelined = wait_for(&mut venue, |events| {
         has(events, "canceled", "m2")
-            && (has(events, "accepted", "m4") && has(events, "canceled", "m3")
-                || has(events, "rejected", "m4") && has(events, "accepted", "m3"))
+            && has(events, "accepted", "m3")
+            && has(events, "accepted", "m4")
+            && (has(events, "canceled", "m3") || restored(events))
     });
-    let last = if has(&pipelined, "accepted", "m4") {
-        "m4"
-    } else {
-        "m3"
-    };
+    let last = if restored(&pipelined) { "m3" } else { "m4" };
     venue.cancel(cancel(last, Side::Buy)).unwrap();
     wait_for(&mut venue, |events| has(events, "canceled", last));
 }
@@ -3649,4 +4901,583 @@ fn hip4_outcome_startup_refusals_and_recovery_position_mismatch() {
         assert!(Instant::now() < deadline, "venue did not stop fatally on position mismatch");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn unknown_placement_stops_recovery_even_with_flat_position() {
+    unresolved_placement(false);
+}
+
+#[test]
+fn failed_reads_keep_the_placement_reserved_and_retry_visible_orders() {
+    unresolved_placement(true);
+}
+
+fn unresolved_placement(failed_reads: bool) {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(300)).unwrap();
+    api.expect_action("scheduleCancel");
+    let positions = api.route_count("clearinghouseState");
+    venue
+        .submit(submit("prior", Side::Buy, 60_000.0, 0.001))
+        .unwrap();
+    let post = socket.expect("order");
+    let wire = action(&post)["orders"][0]["c"].as_str().unwrap();
+    if failed_reads {
+        api.replies("orderStatus", vec![]);
+        api.replies("userFillsByTime", vec![]);
+        api.reply(
+            "openOrders",
+            json!([{"coin":"BTC", "oid":900, "cloid":wire}]),
+        );
+    }
+    socket.close();
+    assert_eq!(
+        action(&socket.expect("cancelByCloid"))["cancels"][0]["cloid"],
+        wire
+    );
+    if failed_reads {
+        let retry = api.expect_action("cancel");
+        assert_eq!(retry["action"]["cancels"][0]["o"], 900);
+    }
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains(wire) && error.contains("prior"), "{error}");
+    assert!(venue.poll().is_empty());
+    assert!(api.route_count("orderStatus") > 0);
+    assert!(api.route_count("userFillsByTime") > 0);
+    assert_eq!(api.route_count("clearinghouseState"), positions);
+    assert!(
+        venue
+            .submit(submit("fresh", Side::Buy, 59_999.0, 0.001))
+            .is_err()
+    );
+    assert!(
+        socket
+            .try_expect("order", Duration::from_millis(100))
+            .is_none()
+    );
+    drop(venue);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+/// An order visible only in the fourth REST snapshot must be cancelled
+/// before the fourth history read, even without a WebSocket update.
+#[test]
+fn late_resting_order_is_cancelled_between_history_reads() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn_live_venue_with_heartbeat(
+        live_config(&socket, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits {
+            reconnect: Duration::from_secs(2),
+            settle: Duration::from_secs(2),
+            poll: Duration::from_millis(50),
+        },
+        Duration::from_millis(80),
+    )
+    .unwrap();
+    venue
+        .submit(submit("prior", Side::Buy, 60_000.0, 0.001))
+        .unwrap();
+    socket.expect("order");
+    api.replies(
+        "openOrders",
+        vec![
+            json!([]),
+            json!([]),
+            json!([]),
+            json!([{"coin":"BTC", "oid":900}]),
+            json!([]),
+        ],
+    );
+    let reads = api.route_count("userFillsByTime");
+    let hold = api.hold_route("exchange:cancel");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let retry = api.expect_action("cancel");
+    assert_eq!(retry["action"]["cancels"][0]["o"], 900);
+    assert!(api.route_count("userFillsByTime") - reads < 4);
+    drop(hold);
+    // REST requests do not keep the recovery WebSocket alive.
+    socket.expect("ping");
+}
+
+#[test]
+fn unanswered_modify_with_empty_history_blocks_fresh_orders() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(300)).unwrap();
+    venue
+        .submit(submit("parent", Side::Buy, 60_000.0, 0.003))
+        .unwrap();
+    let first = socket.expect("order");
+    let wire = action(&first)["orders"][0]["c"].as_str().unwrap();
+    socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
+    wait_for(&mut venue, |ev| !ev.is_empty());
+    // Give the child a distinct submission time in milliseconds.
+    thread::sleep(Duration::from_millis(5));
+    venue.replace(replace("parent", "child", 60_001.)).unwrap();
+    let modify = socket.expect("batchModify");
+    assert_eq!(action(&modify)["modifies"][0]["order"]["c"], wire);
+    let mut terminal = update(cloid(1), 77, "canceled", "0.003", "0.003")["data"][0].clone();
+    terminal["order"]["cloid"] = json!(wire);
+    api.reply("orderStatus", json!({"status":"order","order":terminal}));
+    api.reply("historicalOrders", json!([]));
+    socket.close();
+    socket.expect("cancelByCloid");
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains(wire) && error.contains("child"), "{error}");
+    let polls = api.route_count("historicalOrders");
+    // 10, 20, 40, 80, then at most the remaining 150 ms.
+    assert!((2..=6).contains(&polls), "{polls} history reads");
+    let starts = api.fill_starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), polls);
+    assert!(starts[1] > starts[0], "{starts:?}");
+    assert!(starts[1..].iter().all(|&start| start == starts[1]));
+    assert!(
+        !venue
+            .poll()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Rejected { .. }))
+    );
+    assert!(
+        venue
+            .submit(submit("fresh", Side::Buy, 59_999.0, 0.003))
+            .is_err()
+    );
+}
+
+/// Pause the REST sweep while the socket queues order updates. REST still
+/// reports an empty book when the worker resumes.
+fn hold_recovery_snapshot<'a>(socket: &MockSocket, api: &'a MockApi) -> RouteHold<'a> {
+    api.expect_action("scheduleCancel");
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions":[{"position":{"coin":"BTC","szi":"0.001"}}]}),
+    );
+    let reads = api.route_count("openOrders");
+    let hold = api.hold_route("openOrders");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count("openOrders") == reads {
+        assert!(Instant::now() < deadline, "no recovery sweep");
+        thread::sleep(Duration::from_millis(2));
+    }
+    hold
+}
+
+#[test]
+fn recovery_reads_the_open_queued_after_the_last_cancel() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    let hold = hold_recovery_snapshot(&socket, &api);
+    socket.send(update(key, 77, "canceled", "0.003", "0.002"));
+    socket.send(update(cloid(999), 900, "open", "0.003", "0.003"));
+    thread::sleep(Duration::from_millis(100));
+    drop(hold);
+    // Do not skip past an early scheduleCancel by filtering for cancels.
+    let first = api.actions.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(first["action"]["type"], "cancel");
+    assert_eq!(first["action"]["cancels"][0]["o"], 900);
+    drop(venue);
+}
+
+#[test]
+fn recovery_retries_history_for_offsetting_untracked_fills() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    api.reply("userFillsByTime", json!("mock-429"));
+    let hold = hold_recovery_snapshot(&socket, &api);
+    let mut late = update(cloid(999), 900, "open", "0.003", "0.003");
+    let rows = late["data"].as_array_mut().unwrap();
+    rows.push(update(cloid(998), 901, "open", "0.003", "0.003")["data"][0].clone());
+    rows[1]["order"]["side"] = json!("A");
+    // Both untracked orders filled 0.001 before their remaining size was cancelled.
+    let terminal = rows
+        .iter()
+        .cloned()
+        .map(|mut row| {
+            row["status"] = json!("canceled");
+            row["order"]["sz"] = json!("0.002");
+            json!({"status":"order", "order":row})
+        })
+        .collect();
+    api.replies("orderStatus", terminal);
+    rows.push(update(key, 77, "canceled", "0.003", "0.002")["data"][0].clone());
+    let mut missed = [
+        fill_json(900, 2, "B", "0.001", false),
+        fill_json(901, 3, "A", "0.001", false),
+    ];
+    for fill in &mut missed {
+        fill["time"] = json!(crate::worker::now_timestamp_ns() / 1_000_000);
+    }
+    api.reply("userFillsByTime", json!(missed));
+    socket.send(late);
+    thread::sleep(Duration::from_millis(100));
+    drop(hold);
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("did not place"), "{error}");
+    let starts = api.fill_starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0], starts[1]);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn recovery_requires_fill_history_even_after_the_last_cancel() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    let terminal = update(key, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status":"order", "order":terminal}));
+    api.reply("userFillsByTime", json!("mock-429"));
+    let positions = api.route_count("clearinghouseState");
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("could not verify fill history"), "{error}");
+    assert!(api.route_count("userFillsByTime") > 1);
+    assert_eq!(api.route_count("clearinghouseState"), positions);
+}
+
+#[test]
+fn recovery_applies_late_open_and_counts_a_repeated_fill_once() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(3)).unwrap();
+    api.expect_action("scheduleCancel");
+    venue
+        .submit(submit("prior", Side::Buy, 60_000.0, 0.003))
+        .unwrap();
+    let post = socket.expect("order");
+    let wire = action(&post)["orders"][0]["c"].as_str().unwrap();
+    let key = Cloid::from_str_radix(&wire[2..], 16).unwrap();
+    socket.close();
+    socket.expect("cancelByCloid");
+    socket.send(update(key, 77, "open", "0.003", "0.003"));
+    let accepted = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(matches!(accepted.as_slice(), [OrderEvent::Accepted { .. }]));
+    let fill = fill_json(77, 1, "B", "0.001", false);
+    socket.send(fills(vec![fill.clone()]));
+    let filled = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]));
+    let reads = api.route_count("userFillsByTime");
+    api.reply("userFillsByTime", json!([fill]));
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]}),
+    );
+    let terminal = update(key, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status":"order","order":terminal}));
+    api.expect_action("scheduleCancel");
+    assert!(api.route_count("userFillsByTime") > reads);
+    assert!(matches!(
+        venue.poll().as_slice(),
+        [OrderEvent::Expired { .. }]
+    ));
+    assert!(venue.check_health().is_ok());
+}
+
+#[test]
+fn a_failed_final_open_orders_read_blocks_recovery_after_terminal_status() {
+    assert_invalid_final_snapshot(vec![]);
+    assert_invalid_final_snapshot(vec![json!([{"oid": 900}])]);
+}
+
+fn assert_invalid_final_snapshot(replies: Vec<Value>) {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    let status = update(key, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.reply(
+        "userFillsByTime",
+        json!([fill_json(77, 1, "B", "0.001", false)]),
+    );
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]}),
+    );
+    api.replies("openOrders", replies);
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("openOrders"), "{error}");
+    assert!(
+        venue
+            .submit(submit("fresh", Side::Buy, 59_999.0, 0.003))
+            .is_err()
+    );
+}
+
+#[test]
+fn restart_reconciles_a_late_order_after_shutdown_or_fatal_error() {
+    for fatal in [false, true] {
+        let socket = MockSocket::missing_order();
+        let api = MockApi::start();
+        let start = || spawn(live_config(&socket, &api), Duration::from_secs(2));
+        let mut venue = start().unwrap();
+        venue
+            .submit(submit("sent", Side::Buy, 60_000.0, 0.001))
+            .unwrap();
+        let order = socket.expect("order");
+        let wire = action(&order)["orders"][0]["c"].as_str().unwrap();
+        if fatal {
+            socket.send(json!({"channel":"error","data":"failure"}));
+            wait_unhealthy(&mut venue);
+        }
+        drop(venue);
+        assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+
+        // The first snapshot after restart is empty. The previous order
+        // appears only after the new session subscribes.
+        let reads = api.route_count("openOrders");
+        let positions = api.route_count("clearinghouseState");
+        api.replies(
+            "openOrders",
+            vec![
+                json!([]),
+                json!([{"coin":"BTC","oid":900,"cloid":wire}]),
+                json!([]),
+            ],
+        );
+        api.reply(
+            "clearinghouseState",
+            json!({"assetPositions":[{"position":{"coin":"BTC","szi":"0.001"}}]}),
+        );
+        let mut restarted = start().unwrap();
+        let cancel = api.expect_action("cancel");
+        assert_eq!(cancel["action"]["cancels"], json!([{"a":1,"o":900}]));
+        assert_eq!(api.route_count("openOrders"), reads + 3);
+        assert_eq!(api.route_count("clearinghouseState"), positions + 1);
+        // With no new trades, recovery must agree with the nonzero baseline.
+        api.expect_action("scheduleCancel");
+        socket.close();
+        api.expect_action("scheduleCancel");
+        assert!(restarted.check_health().is_ok());
+        drop(restarted);
+    }
+}
+
+#[test]
+fn a_bad_open_order_does_not_strand_other_orders_during_shutdown() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    api.reply(
+        "openOrders",
+        json!([
+            {"coin":"BTC"}, {"coin":"ETH","oid":101}, {"coin":"BTC","oid":900}
+        ]),
+    );
+    drop(venue);
+    let sweep = api.expect_action("cancel");
+    assert_eq!(sweep["action"]["cancels"], json!([{"a":1, "o":900}]));
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn a_per_order_error_does_not_skip_later_cancel_batches_on_reconnect() {
+    let socket = MockSocket::with_cancel_error(Some("rate limited"));
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(300)).unwrap();
+    for i in 0..=MAX_BATCH_SIZE {
+        venue
+            .submit(submit(&format!("order{i}"), Side::Buy, 60_000.0, 0.001))
+            .unwrap();
+    }
+    let mut sent = Vec::new();
+    while sent.len() <= MAX_BATCH_SIZE {
+        let post = socket.expect("order");
+        for order in action(&post)["orders"].as_array().unwrap() {
+            sent.push(order["c"].clone());
+        }
+    }
+    socket.close();
+    let first = socket.expect("cancelByCloid");
+    let second = socket.expect("cancelByCloid");
+    assert_eq!(
+        action(&first)["cancels"].as_array().unwrap().len(),
+        MAX_BATCH_SIZE
+    );
+    assert_eq!(action(&second)["cancels"][0]["cloid"], sent[MAX_BATCH_SIZE]);
+    assert!(wait_unhealthy(&mut venue).contains("rate limited"));
+}
+
+#[test]
+fn a_failed_flush_only_keeps_attempted_placements_and_modify_versions() {
+    for writes in 0..=2 {
+        let mut book = orders();
+        resting(&mut book, "parent", 0.003, 77);
+        book.replace(&replace("parent", "child", 60_001.), NOW)
+            .unwrap();
+        book.submit(&submit("new", Side::Buy, 60_000., 0.001), NOW)
+            .unwrap();
+        let batch = book.take_posts(NOW).unwrap();
+        assert_eq!(batch.len(), 2);
+        // Zero attempts models a signing failure. Otherwise the last
+        // attempted post failed, and must be treated as possibly delivered.
+        for post in &batch[..writes] {
+            book.mark_sending(post.id);
+        }
+        let rejected = book.lose_connection(NOW);
+        assert_eq!(rejected.len(), 2 - writes);
+        assert!(rejected.iter().all(|event| matches!(
+            event,
+            OrderEvent::Rejected {
+                reason: RejectReason::NotSent(_),
+                ..
+            }
+        )));
+        assert_eq!(
+            book.open_orders(),
+            vec![cloid(1), cloid(2), cloid(3)][..writes + 1]
+        );
+        assert_eq!(book.has_unresolved_transmission(), writes != 0);
+    }
+}
+
+#[test]
+fn startup_requires_a_fresh_empty_book_and_a_readable_position() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let start = || spawn(live_config(&socket, &api), Duration::from_secs(2));
+    for invalid in [
+        json!({"error":"unavailable"}),
+        json!([{"coin":"BTC"}]),
+        json!([{"coin":"BTC","oid":900}]),
+    ] {
+        api.replies("openOrders", vec![json!([]), invalid]);
+        assert!(start().is_err());
+    }
+    assert_eq!(api.route_count("clearinghouseState"), 0);
+    api.reply("openOrders", json!([]));
+    api.replies("clearinghouseState", vec![]);
+    assert!(start().is_err());
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 0);
+}
+
+#[test]
+fn previous_session_open_after_startup_blocks_quotes_until_reconciled() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let start = || spawn(live_config(&socket, &api), Duration::from_secs(3)).unwrap();
+    let mut prior = start();
+    prior
+        .submit(submit("prior", Side::Buy, 60_000., 0.003))
+        .unwrap();
+    let post = socket.expect("order");
+    let wire = action(&post)["orders"][0]["c"].as_str().unwrap();
+    let key = Cloid::from_str_radix(&wire[2..], 16).unwrap();
+    drop(prior);
+    let mut venue = start();
+    let reads = api.route_count("openOrders");
+    let positions = api.route_count("clearinghouseState");
+    // Even if REST does not list the order, the socket supplies its oid.
+    socket.send(update(key, 77, "open", "0.003", "0.003"));
+    let cancel = api.expect_action("cancel");
+    assert_eq!(cancel["action"]["cancels"], json!([{"a":1,"o":77}]));
+    venue
+        .submit(submit("blocked", Side::Buy, 59_999., 0.003))
+        .unwrap();
+    let rejected = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(matches!(rejected.as_slice(), [OrderEvent::Rejected {
+        internal_order_id, reason: RejectReason::NotSent(_), ..
+    }] if internal_order_id.as_str() == "blocked"));
+    assert!(
+        socket
+            .try_expect("order", Duration::from_millis(50))
+            .is_none()
+    );
+    let canceled = update(key, 77, "canceled", "0.003", "0.003")["data"][0].clone();
+    api.reply("orderStatus", json!({"status":"order","order":canceled}));
+    api.expect_action("scheduleCancel");
+    assert!(api.route_count("openOrders") > reads);
+    assert!(api.route_count("clearinghouseState") > positions);
+    assert!(venue.poll().is_empty());
+    // A quote offered during the final drain can still be refused locally.
+    let fresh = (0..4)
+        .find_map(|i| {
+            venue
+                .submit(submit(&format!("fresh{i}"), Side::Buy, 59_998., 0.003))
+                .unwrap();
+            socket.try_expect("order", Duration::from_millis(100))
+        })
+        .expect("no new order after terminal status and account checks");
+    assert_eq!(action(&fresh)["orders"][0]["p"], "59998");
+    assert!(venue.check_health().is_ok());
+}
+
+#[test]
+fn untracked_open_without_cloid_cannot_be_cleared_by_empty_snapshots() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(300)).unwrap();
+    let mut open = update(cloid(1), 905, "open", "0.003", "0.003");
+    open["data"][0]["order"]["cloid"] = Value::Null;
+    socket.send(open);
+    let cancel = api.expect_action("cancel");
+    assert_eq!(cancel["action"]["cancels"][0]["o"], 905);
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("untracked oid 905"), "{error}");
+    assert!(
+        venue
+            .submit(submit("fresh", Side::Buy, 59_999., 0.003))
+            .is_err()
+    );
+    drop(venue);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn shutdown_disarms_only_after_confirming_the_book_is_empty() {
+    for (confirmation, disarm) in [
+        (json!([{"coin":"BTC","oid":77}]), false),
+        (json!({"error":"read failed"}), false),
+        (json!([]), true),
+    ] {
+        let socket = MockSocket::missing_order();
+        let api = MockApi::start();
+        let (venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+        api.expect_action("scheduleCancel");
+        let reads = api.route_count("openOrders");
+        api.replies(
+            "openOrders",
+            vec![json!([{"coin":"BTC","oid":77}]), confirmation],
+        );
+        api.reply(
+            "exchange:cancel",
+            json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[
+                {"error":"Order was never placed, already canceled, or filled."}
+            ]}}}),
+        );
+        drop(venue);
+        assert_eq!(api.route_count("openOrders"), reads + 2);
+        assert_eq!(api.route_count("exchange:cancel"), 1);
+        assert_eq!(
+            api.route_count("exchange:scheduleCancel"),
+            if disarm { 2 } else { 1 }
+        );
+        if disarm {
+            assert!(
+                api.expect_action("scheduleCancel")["action"]
+                    .get("time")
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn shutdown_checks_the_account_even_without_local_orders() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    api.reply("openOrders", json!([{"coin":"BTC","oid":77}]));
+    drop(venue);
+    assert_eq!(api.route_count("exchange:cancel"), 1);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
 }

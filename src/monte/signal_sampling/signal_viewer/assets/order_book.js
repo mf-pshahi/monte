@@ -3,6 +3,7 @@
 let bookDisplayMeta = new Map();
 let syncingBookScroll = false;
 const PRICE_SCALE = 100000000;
+const MAX_PRICE_DECIMALS = 8;
 const DENSE_LEVEL_LIMIT = 50;
 const ALIGNED_BOOK_MIDPOINT_TOLERANCE = 0.05;
 const BOOK_HEADER_HEIGHT_PX = 24;
@@ -62,7 +63,10 @@ function updateBookStats(stats, value, kind) {
   if (!Number.isFinite(value)) return;
   const decimalKey = kind === "price" ? "priceDecimals" : "quantityDecimals";
   const valuesKey = kind === "price" ? "priceValues" : "quantityValues";
-  const decimals = kind === "price" ? decimalPlaces(value) : quantityDecimalPlaces(value);
+  const decimals =
+    kind === "price"
+      ? Math.min(MAX_PRICE_DECIMALS, decimalPlaces(value))
+      : quantityDecimalPlaces(value);
   stats[decimalKey] = Math.max(stats[decimalKey], decimals);
   stats[valuesKey].push(value);
 }
@@ -253,7 +257,12 @@ function sideMap(levels) {
   const levelsByPrice = new Map();
   for (const level of levels) {
     const key = priceInt(level.price);
-    if (key !== null && hasDisplayQuantity(level.quantity)) levelsByPrice.set(key, level);
+    if (key === null || !hasDisplayQuantity(level.quantity)) continue;
+    // Distinct AMM levels can share a display price near maturity.
+    const previous = levelsByPrice.get(key);
+    levelsByPrice.set(key, previous
+      ? { ...previous, quantity: Number(previous.quantity) + Number(level.quantity) }
+      : level);
   }
   return levelsByPrice;
 }

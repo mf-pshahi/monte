@@ -129,8 +129,10 @@ Venues that resolve their own markets, and the entry each lists:
 | KuCoin | `{"category": "spot", "symbol": "BTC-USDT"}` / `{"category": "perp", "symbol": "XBTUSDTM"}` |
 | Lighter | `{"market_index": 91}` |
 | OKX | `{"inst_id": "BTC-USDT-SWAP"}` |
+| PENDLE | `{"chain_id": 143, "market_address": "0x...", "kind": "both" \| "pt" \| "yt"}`; named `PENDLE.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` |
 | Polymarket | `{"token_id": "<clob_token_id>"}`; named `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` |
 | QFEX | `{"symbol": "AAPL-USD"}` |
+| Kalshi | `{"category": "event", "ticker": "KXBTC-26DEC31-T100000"}` or `{"category": "perp", "ticker": "KXBTCPERP"}` |
 | Travix | `{"symbol": "BTC-USDC"}` |
 | UNIV3 | `{"chain_id": 143, "pool_address": "0x..."}`; named `UNIV3.<chain ID>.<BASE><QUOTE>_<fee in pips>` (`1 pip = 1e-6`, e.g. `500 = 0.05%`) |
 | UNIV4 | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x..."}`: the pool ID and the key it hashes from; named `UNIV4.<chain ID>.<BASE><QUOTE>_<fee in pips>` |
@@ -147,7 +149,7 @@ market the recorder resolves, so keep it in step with the ID beside it.
 Every venue resolves its own markets: no recorder reads a checked-in config,
 and the deployment config refuses an instrument ID as an entry.
 
-The on-chain venues (Kuru, KURU2, Crystal, SLIPSTREAM, UNIV3, UNIV4) resolve from
+The on-chain venues (Kuru, KURU2, Crystal, PENDLE, SLIPSTREAM, UNIV3, UNIV4) resolve from
 contract views; UNIV4 first checks each listed pool key hashes to its pool
 ID. Their resolvers share `evm::market_definition` in `crates/venues`
 (view calls, tokens, name parts), the shared engine writes the header from

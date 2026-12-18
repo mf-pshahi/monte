@@ -18,8 +18,10 @@ mod databento;
 mod extended;
 pub mod fallback;
 mod gate;
+pub(crate) mod generic;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
+mod kalshi;
 mod kraken;
 mod kucoin;
 mod kuru;
@@ -57,11 +59,13 @@ pub(crate) use bybit::load_test_packets as load_bybit_test_packets;
 #[cfg(test)]
 pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 
+pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
 pub use size_rules::{RecordedSizeRules, recorded_base_asset, recorded_size_rules, units_per_step};
 
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
 use crate::crystal::replay::CrystalHistoricalSource;
 use crate::kuru2::replay::Kuru2HistoricalSource;
+use crate::pendle::replay::PendleHistoricalSource;
 use crate::recorder_common::env_var_any;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate, SourceExchange};
@@ -78,8 +82,10 @@ use continuation::ReplayContinuation;
 use databento::DatabentoHistoricalSource;
 use extended::ExtendedHistoricalSource;
 use gate::GateHistoricalSource;
+use generic::GenericHistoricalSource;
 use hellotrade::HelloTradeHistoricalSource;
 use hyperliquid::HyperliquidHistoricalSource;
+use kalshi::KalshiHistoricalSource;
 use kraken::KrakenHistoricalSource;
 use kucoin::KucoinHistoricalSource;
 use kuru::KuruHistoricalSource;
@@ -136,6 +142,7 @@ pub const CONTINUOUS_REPLAY_WINDOW_NS: Timestamp = 60 * 1_000_000_000;
 #[derive(Clone)]
 pub struct HistoricalMarketDataReader {
     market_data_root: PathBuf,
+    feed_sources: BTreeMap<InstrumentId, HistoricalFeedSource>,
     fallback_market_data_root: Option<PathBuf>,
     target_colo: Option<String>,
     provenance: Arc<Mutex<BTreeMap<InstrumentId, Vec<ReplaySourceSpan>>>>,
@@ -471,6 +478,7 @@ impl HistoricalMarketDataReader {
         let target_colo = env_var_any(&["MARKET_DATA_COLO"]).filter(|v| !v.trim().is_empty());
         Ok(Self {
             market_data_root,
+            feed_sources: BTreeMap::new(),
             fallback_market_data_root,
             target_colo,
             provenance: Arc::new(Mutex::new(BTreeMap::new())),
@@ -499,6 +507,7 @@ impl HistoricalMarketDataReader {
     pub(crate) fn without_provenance(&self) -> Self {
         Self {
             market_data_root: self.market_data_root.clone(),
+            feed_sources: self.feed_sources.clone(),
             fallback_market_data_root: self.fallback_market_data_root.clone(),
             target_colo: self.target_colo.clone(),
             provenance: Arc::new(Mutex::new(BTreeMap::new())),
@@ -516,6 +525,23 @@ impl HistoricalMarketDataReader {
     fn record_provenance(&self, instrument: &InstrumentId, span: ReplaySourceSpan) {
         let mut map = self.provenance.lock().expect("provenance lock");
         fallback::record_span(map.entry(instrument.clone()).or_default(), span);
+    }
+
+    pub fn with_feed_sources(
+        mut self,
+        feed_sources: impl IntoIterator<Item = (InstrumentId, HistoricalFeedSource)>,
+    ) -> Self {
+        self.feed_sources.extend(feed_sources);
+        self
+    }
+
+    pub fn with_feed_source(
+        mut self,
+        instrument: impl Into<InstrumentId>,
+        source: HistoricalFeedSource,
+    ) -> Self {
+        self.feed_sources.insert(instrument.into(), source);
+        self
     }
 
     /// Load packets for one instrument in the order persisted in the underlying Avro files.
@@ -539,6 +565,10 @@ impl HistoricalMarketDataReader {
         )
     }
 
+    fn is_external(&self, instrument: &InstrumentId) -> bool {
+        matches!(self.feed_sources.get(instrument), Some(HistoricalFeedSource { source: HistoricalArchiveSource::External, .. }))
+    }
+
     fn fallback_shift_ns(&self, instrument: &InstrumentId) -> Option<i64> {
         self.fallback_market_data_root.as_deref()?;
         match self.target_colo.as_deref() {
@@ -559,7 +589,7 @@ impl HistoricalMarketDataReader {
     ) -> Result<Vec<MarketDataPacket>> {
         let packets = if let (Some(fallback_root), Some(shift_ns)) = (
             self.fallback_market_data_root.as_deref(),
-            self.fallback_shift_ns(instrument),
+            self.fallback_shift_ns(instrument).filter(|_| !self.is_external(instrument)),
         ) {
             let (spans, tardis_dir) = fallback::plan_replay_spans(
                 &self.market_data_root,
@@ -691,7 +721,7 @@ impl HistoricalMarketDataReader {
             .into_iter()
             .map(|packet| crate::quantity_scaling::scale_packet(packet, multiplier))
             .collect();
-        if !SourceExchange::from_instrument(instrument).is_onchain() {
+        if self.is_external(instrument) || !SourceExchange::from_instrument(instrument).is_onchain() {
             return Ok(packets);
         }
         let mut local = ReceiveClock::default();
@@ -729,6 +759,40 @@ impl HistoricalMarketDataReader {
                 )
             };
         }
+        let (allow_external_fallback, explicit_external) = match self.feed_sources.get(instrument) {
+            Some(HistoricalFeedSource {
+                source: HistoricalArchiveSource::External,
+                channel,
+            }) => (
+                false,
+                Some(GenericHistoricalSource.load_packets(
+                    &self.market_data_root,
+                    instrument,
+                    channel.as_deref(),
+                    start_ns,
+                    end_ns,
+                    require_end_coverage,
+                    continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
+                )),
+            ),
+            Some(HistoricalFeedSource {
+                source: HistoricalArchiveSource::Native,
+                channel,
+            }) => {
+                if let Some(ch) = channel {
+                    bail!(
+                        "native archive source for {instrument} does not support channel {ch:?}"
+                    );
+                }
+                (false, None)
+            }
+            None => (true, None),
+        };
+        if let Some(result) = explicit_external {
+            return result;
+        }
         if let Some(partition_root) =
             tardis::find_tardis_market_dir(&self.market_data_root, instrument)?
         {
@@ -750,6 +814,7 @@ impl HistoricalMarketDataReader {
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
             "QFEX" => load!(QfexHistoricalSource),
+            "KALSHI" => load!(KalshiHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
@@ -959,10 +1024,31 @@ impl HistoricalMarketDataReader {
                     profile.as_deref_mut(),
                 )
             }
+            monte_venues::pendle::definition::VENUE => load!(PendleHistoricalSource),
             monte_venues::slipstream::definition::VENUE => {
                 crate::clmm::replay::load_pool_packets::<crate::slipstream::Slipstream>(
                     &self.market_data_root,
                     instrument,
+                    start_ns,
+                    end_ns,
+                    require_end_coverage,
+                    continuation,
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
+                )
+            }
+            other
+                if allow_external_fallback
+                    && (crate::instrument_metadata::is_external_venue(other)
+                        || GenericHistoricalSource::has_archive(
+                            &self.market_data_root,
+                            instrument,
+                        )) =>
+            {
+                GenericHistoricalSource.load_packets(
+                    &self.market_data_root,
+                    instrument,
+                    None,
                     start_ns,
                     end_ns,
                     require_end_coverage,
