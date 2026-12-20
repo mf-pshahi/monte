@@ -114,6 +114,12 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // maker rebates on fee-enabled markets, docs.polymarket.com, 2026-12),
         // so there is no single flat bps default.
         polymarket::VENUE => None,
+        // Kalshi event fees are nonlinear in price (`ceil(0.07 * C * P * (1 - P))`
+        // taker; series-dependent maker fees `ceil(0.0175 * C * P * (1 - P))` or 0),
+        // and Kalshi perp/margin fees vary by asset class and member tier
+        // (`GET /margin/fees`, docs.kalshi.com, 2026-12), so there is no single
+        // flat bps default. Live fills report exact `fee_cost` per fill.
+        crate::kalshi::VENUE => None,
         // QFEX Tier 5 (< $2M 30-day effective volume; docs.qfex.com/qfex/fees,
         // 2026-12): single stocks (the common case across ~340 listed symbols)
         // pay 5.0 bps maker / 10.0 bps taker; commodities and equity indices
@@ -123,6 +129,14 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // and suffix their instrument IDs with `tickSpacing` rather than fee,
         // so there is no static bps default from the symbol alone.
         crate::slipstream::definition::VENUE => None,
+        // Pendle AMM swap fees depend on time to expiry (`exp(lnFeeRateRoot * T / 365d)`)
+        // and per-market router fee overrides (`factory.getMarketConfig(market, router)`),
+        // and are already baked into the projected PT/YT book prices.
+        crate::pendle::definition::VENUE => None,
+        // Pendle Limit Order Book maker fees are 0, while taker fees scale with
+        // time to expiry and implied rate on `PendleLimitRouter`, so there is
+        // no static flat bps default.
+        crate::pendle_lob::VENUE => None,
         _ => None,
     }
 }
@@ -229,6 +243,12 @@ mod tests {
             "UNIV3.143.MONUSDC_10000",
             // Slipstream suffixes tick spacing, not fee, and uses dynamic fees.
             "SLIPSTREAM.99901.KNTQHYPE_200",
+            // Pendle AMM swap fees scale with time-to-expiry and router fee overrides.
+            "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+            // Pendle LOB taker fees scale with time-to-expiry and implied rate.
+            "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
         ] {
             assert_eq!(fees(instrument), None, "{instrument}");
         }

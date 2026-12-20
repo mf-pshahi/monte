@@ -598,15 +598,16 @@ def _partition_from_value(value: Any) -> PartitionKey:
     if not isinstance(instrument, str):
         raise ValueError("cached partition instrument is required")
     if isinstance(exchange, str):
+        venue = persisted_venue(exchange.upper())
         # A full ID starts with its venue and a dot; a symbol can hold a dot of
         # its own (HYPERLIQUID's XYZ.ANTUSDCP), so a dot alone proves nothing.
         if instrument.upper().startswith(exchange.upper() + "."):
             parsed_exchange, market_instrument = split_instrument(instrument)
-            if parsed_exchange != exchange.upper():
+            if parsed_exchange != venue:
                 raise ValueError("cached partition exchange conflicts with instrument")
         else:
             market_instrument = instrument
-            parsed_exchange = exchange.upper()
+            parsed_exchange = venue
     else:
         parsed_exchange, market_instrument = split_instrument(instrument)
     return PartitionKey(

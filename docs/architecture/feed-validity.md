@@ -16,6 +16,9 @@
   after a feed's publisher session changes, which re-seeds it.
 - **A recorder that stops publishing goes stale on the wall clock;** a wrong
   book that does not cross stays valid.
+- **A strategy can say it does not need a feed's book** (`requires_book:
+  false`): it holds no Actor back unless stale or gapped, and an Actor on
+  its instrument quotes it empty once it has shown any book at all.
 
 How each venue's book is built: [Market Data Feeds](market-data-feeds.md).
 Which clock age reads: [Timestamps](../concepts/timestamps.md).
@@ -29,6 +32,7 @@ Which clock age reads: [Timestamps](../concepts/timestamps.md).
     - [Silent feeds](#silent-feeds)
   - [Crossed](#crossed)
   - [Gapped](#gapped)
+- [A book the strategy does not need](#a-book-the-strategy-does-not-need)
 - [Where validity shows](#where-validity-shows)
 - [What does not make a feed invalid](#what-does-not-make-a-feed-invalid)
 
@@ -36,7 +40,9 @@ Which clock age reads: [Timestamps](../concepts/timestamps.md).
 
 `MarketDataEngine::feed_is_valid` is the one place that decides: a feed is
 valid when it is seeded, not stale, not gapped, and not crossed. While any
-feed in a strategy's config is invalid:
+feed in a strategy's config is invalid (for a feed whose book the strategy
+does not need, see [A book the strategy does not
+need](#a-book-the-strategy-does-not-need)):
 
 - No Actor is evaluated, so no Actor submits, modifies, or cancels an order.
 - PnL is still marked, so an operator sees the current value of any position
@@ -169,8 +175,8 @@ stale when **no envelope has arrived for it** for longer than its limit:
 
 | Feed | Default limit | Why |
 | --- | --- | --- |
-| Off-chain venue (Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, KuCoin, OKX, Kraken, Hyperliquid, Lighter, Polymarket, QFEX, Travix, Upbit, Databento, HelloTrade, Pyth Pro) | 30 s | Each recorder publishes every venue stream message it receives, and a venue stream keeps sending while its market trades. The same 30 s that makes arriving data stale. |
-| On chain (Kuru, KURU2, Crystal, SLIPSTREAM, UNIV3, UNIV4) | 90 s | The recorder publishes only blocks that touch the market, so a quiet market can send no update for minutes. It also publishes the whole book every minute of block time, which is the signal a healthy quiet feed always sends: one minute, plus the same 30 s. |
+| Off-chain venue (Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kalshi, KuCoin, OKX, Kraken, Hyperliquid, Lighter, PENDLELOB, Polymarket, QFEX, Travix, Upbit, Databento, HelloTrade, Pyth Pro) | 30 s | Each recorder publishes every venue stream message it receives, and a venue stream keeps sending while its market trades. The same 30 s that makes arriving data stale. |
+| On chain (Kuru, KURU2, Crystal, PENDLE, SLIPSTREAM, UNIV3, UNIV4) | 90 s | The recorder publishes only blocks that touch the market, so a quiet market can send no update for minutes. It also publishes the whole book every minute of block time, which is the signal a healthy quiet feed always sends: one minute, plus the same 30 s. |
 
 In the committed fixture recordings, no off-chain venue feed goes longer than about
 11 s without an envelope (Binance and Coinbase MON), and a quiet Crystal MON
@@ -228,7 +234,11 @@ though the offline correctness invariant in
 [Market Data Correctness](market-data-correctness.md) flags locked books during
 feed validation.
 
-When a feed becomes crossed, the strategy:
+A book with `requires_book: false` still reports its crossed state in strategy
+status. Its crossings and recoveries produce no strategy or live loop log
+entries.
+
+When a required book crosses, the strategy takes the following steps.
 
 1. treats the feed as invalid, so no Actor runs;
 2. cancels every open order, with action trigger `crossed_book`;
@@ -237,7 +247,7 @@ When a feed becomes crossed, the strategy:
    <bid> above best ask <ask>; ...` and writes it as an error to the strategy
    log.
 
-The feed is valid again as soon as an update leaves it uncrossed, which logs
+When that book uncrosses, the live loop logs
 `live feed <instrument> uncrossed at publisher_sequence <sequence>,
 publisher_session_id <session>` (info in the strategy log).
 
@@ -289,13 +299,24 @@ When a feed skips a sequence, the strategy:
 
 Recovery:
 
-- Valid again 10 seconds later, logging `live feed <instrument> valid again
-  after its 10s hold for lost messages` (info). The strategy requotes in a
-  cycle of its own (action trigger `feed_hold_released`) once no packet is
-  waiting, rather than at the next packet.
-- The hold runs on the live loop's own clock, not on arriving data, so a feed
-  that goes quiet right after its gap still comes back on time: the loop
-  wakes when the hold runs out. Limit: `FEED_GAP_HOLD_NS` in `monte_bot`.
+- Every gap starts a 10-second hold (`FEED_GAP_HOLD_NS` in `monte_bot`).
+  [Scalar-only feeds](../signals/external-scalar.md#behavior-and-validity)
+  release the hold on that timer alone. This preserves the last value of
+  each scalar key until the publisher updates or invalidates it.
+- All other feeds also need an accepted book update. The envelope that
+  detected the gap qualifies only if it carries a non-empty full book
+  snapshot. After that, any book update on the next consecutive sequence
+  or on sequence zero of a new session qualifies. Trades, scalar updates
+  and empty envelopes leave the book requirement in place.
+- Repeated, regressing or missing publisher sequences cannot satisfy the
+  book requirement. Neither can strictly older off-chain packets. Equal
+  timestamps are fine when the publisher sequence advances.
+- The live loop wakes at expiry if the book requirement is satisfied or
+  the feed is scalar-only. Otherwise it waits for a qualifying update.
+  [Staleness](#stale) independently keeps a feed invalid.
+- On release the runtime logs `live feed <instrument> valid again after
+  its 10s hold for lost messages` (info). The strategy requotes in a cycle
+  of its own (action trigger `feed_hold_released`) once no packet is waiting.
 - A gap that lands while a feed is already held is logged in its own right and
   pushes the hold out from when it arrived.
 - The hold is a wait, not a repair. Most gaps are one message in a busy book,
@@ -335,20 +356,57 @@ What counts:
   lost the ones before it, and is a gap like any other (logged as
   `publisher_sequence began a new session at <seen>`).
 
+## A book the strategy does not need
+
+Some books a strategy can quote without:
+
+- **Its own venue's book, when it is the only maker there.** The book holds
+  only the strategy's orders, so it is empty before the first quote and
+  again whenever the strategy cancels them all. A recorder that publishes
+  such a book as snapshots with no levels leaves the feed unseeded (see
+  [Not yet seeded](#not-yet-seeded)), so holding the strategy for it would
+  stop it for good: the quotes that would seed the book never go out.
+- **A reference book its Signals fall back from** when it has none or it is
+  crossed, such as consolidated equity quotes: empty outside trading hours,
+  and crossed for a few milliseconds at times.
+
+`requires_book: false` in the strategy's
+[feed settings](../concepts/strategies/config.md#feed-settings) says so. For
+that feed:
+
+- Neither not yet seeded nor crossed holds the strategy back, nor cancels
+  anything, and the feed is not listed as unseeded. Order events keep waking
+  Actors.
+- Its updates are still applied, and its Signals read the book as it is. A
+  Signal that needs both sides is invalid while one is missing, and an Actor
+  valued by it acts as on any invalid valuation.
+- An Actor quoting its instrument runs while the book has no levels, against
+  an empty book, once the feed has shown any book data, which a snapshot
+  with no levels counts as. The first frame wakes the Actor even when its
+  valuation is unchanged. Until then that Actor alone waits, so it never
+  quotes a book it has not seen. Without the setting such an Actor is
+  skipped, even on a seeded feed whose levels have all gone, except in a
+  cancel-only mode.
+- Stale and gapped still hold the strategy and cancel open orders: they say
+  the feed stopped or lost messages, not what its book holds.
+- The strategy status still reports the feed's own `valid`, `crossed`, and
+  so on, so a feed can show invalid while the strategy quotes.
+
 ## Where validity shows
 
 - **Strategy status** (`strategy.<id>.status`): `feeds_valid`, and a `feeds`
-  list with `valid`, `stale`, `crossed`, and `gapped` per instrument.
+  list with `requires_book`, `valid`, `stale`, `crossed`, and `gapped` per instrument.
 - **Viewer**: a held strategy is badged `crossed`, `stale`, `gapped`, or
   `unseeded`, naming the feeds holding it; an unseeded ladder (order-book view)
   is marked rather than shown as a thin book.
 - **Strategy log** (the viewer's log pane and the strategy log file): going
-  stale or crossed is an `ERROR` line, becoming fresh or uncrossed an `INFO`
+  stale or crossing a required book is an `ERROR` line, recovering an `INFO`
   line, and a feed removing stale orders a `WARN` line. "Errors only" hides the
   `INFO` lines.
-- **Live loop** (stdout, so journald): the status line names every invalid feed
-  in `waiting_for_feeds`; the first full seeding, going stale or crossed, and
-  recovering are logged.
+- **Live loop** (stdout, so journald): the status line names each feed
+  holding the strategy in `waiting_for_feeds`. The log records when feed
+  requirements are first met, when feeds go stale or required books cross,
+  and when they recover.
 
 ## What does not make a feed invalid
 

@@ -8,8 +8,8 @@ use crate::{
 };
 use monte_actors::{ActorOrderEvent, ActorOrderEventKind, OrderIntent, StrategyMode};
 use monte_config::{PnlMarkSignalConfig, StrategyConfig};
+use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp};
-use monte_engine::max_book_depth_bps_from_settings;
 use monte_execution::{
     LiveOrder, OrderEvent, OrderManager, OrderManagerError, OrderRequest, actor_order_status,
 };
@@ -37,8 +37,8 @@ pub struct StrategyEngine {
     /// This strategy's feeds as indices into the engine a cycle runs against.
     pub(crate) feed_indices: FeedIndices,
     /// Whether each of this strategy's feeds, in `feed_indices` order, was
-    /// crossed at the last cycle. A feed newly crossed cancels every open
-    /// order.
+    /// crossed at the last cycle, a book it does not need never. A feed newly
+    /// crossed cancels every open order.
     pub(crate) feeds_crossed: Vec<bool>,
     /// The same feeds by instrument, rebuilt only when one changes.
     pub(crate) crossed_feeds: BTreeSet<InstrumentId>,
@@ -205,8 +205,11 @@ impl StrategyEngine {
             &config.feeds,
             signal_registry,
         )?;
-        market_data.set_max_book_depth_bps(max_book_depth_bps_from_settings(&config.feed_settings));
+        market_data.apply_feed_settings(&config.feed_settings);
         let strategy = StrategyRuntime::from_config(config, options)?;
+        for instrument in strategy.traded_instruments() {
+            market_data.set_feed_seed_on_scalar(&instrument, false);
+        }
         let pnl_mark_signals = pnl_mark_signals_for_config(config, options)?;
         if pnl_mark_signals.is_empty() {
             return Err(StrategyEngineBuildError::MissingPnlMarkSignal);
@@ -219,7 +222,8 @@ impl StrategyEngine {
             }
         }
 
-        let feed_indices = FeedIndices::new(&market_data);
+        let feed_indices =
+            FeedIndices::new(&market_data, |instrument| config.feed_requires_book(instrument));
         let feeds_crossed = vec![false; market_data.feeds.len()];
         let own_resting_order_instruments = if options.feeds_show_own_orders {
             market_data.own_resting_order_instruments()
@@ -260,7 +264,9 @@ impl StrategyEngine {
     /// Whether every feed in this strategy's config has been seeded by a
     /// snapshot. A book built from incremental updates alone is missing
     /// whatever was already resting when the consumer connected, which is the
-    /// depth nearest the touch, so it is too thin and usually too wide.
+    /// depth nearest the touch, so it is too thin and usually too wide. A
+    /// book the strategy does not need asks only that the feed is neither
+    /// stale nor gapped (`requires_book`).
     pub fn feeds_valid(&self) -> bool {
         self.feeds_valid_with(&self.market_data)
     }
@@ -269,32 +275,27 @@ impl StrategyEngine {
     /// which for a strategy in a batch run is the one it shares with the
     /// others. Only this strategy's own feeds are considered.
     fn feeds_valid_with(&self, market_data: &MarketDataEngine) -> bool {
-        self.feed_indices
-            .in_engine(market_data)
-            .iter()
-            .all(|index| index.is_some_and(|index| market_data.feeds.is_valid_at(index)))
+        self.feed_indices.needs_met(market_data)
     }
 
     /// Map this strategy's feeds into the engine it shares with the others in
-    /// a batch run, before a cycle against it.
+    /// a batch run, before a cycle against it, and note the books there.
     fn index_feeds_in(&mut self, shared_market_data: &MarketDataEngine) {
         self.feed_indices
             .index_in(&self.market_data, shared_market_data);
+        self.feed_indices.note_book_data(shared_market_data);
     }
 
     /// The feeds still waiting for their first snapshot, which is what an
-    /// operator sees when a strategy has not started.
+    /// operator sees when a strategy has not started. Each is listed while
+    /// it holds the strategy, as `feeds_valid` judges it.
     pub fn unseeded_feeds(&self) -> Vec<&InstrumentId> {
         self.unseeded_feeds_in(&self.market_data)
     }
 
     /// The same, against a market data engine shared with other strategies.
     pub fn unseeded_feeds_in(&self, shared: &MarketDataEngine) -> Vec<&InstrumentId> {
-        self.market_data
-            .feeds
-            .keys()
-            .filter(|instrument| !shared.feed_is_valid(instrument))
-            .collect()
+        self.feed_indices.needs_unmet(&self.market_data, shared)
     }
 
     #[cfg(feature = "profiling")]
@@ -489,6 +490,8 @@ impl StrategyEngine {
         let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
         self.index_feeds_in(shared_market_data);
         let feeds_valid = self.feeds_valid_with(shared_market_data);
+        let with_empty = self.with_empty_books(books);
+        let books = &*with_empty;
         self.collect_cycle_from(
             CycleNotifications::Omit(signal_notifications),
             timestamp,
@@ -527,6 +530,8 @@ impl StrategyEngine {
         let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
         self.index_feeds_in(shared_market_data);
         let feeds_valid = self.feeds_valid_with(shared_market_data);
+        let with_empty = self.with_empty_books(books);
+        let books = &*with_empty;
         self.collect_cycle_from(
             CycleNotifications::Omit(signal_notifications),
             timestamp,
@@ -558,6 +563,8 @@ impl StrategyEngine {
         }
         self.index_feeds_in(shared_market_data);
         let feeds_valid = self.feeds_valid_with(shared_market_data);
+        let with_empty = self.with_empty_books(books);
+        let books = &*with_empty;
         self.collect_signal_tail_from(
             timestamp,
             cycle,
@@ -727,7 +734,7 @@ impl StrategyEngine {
             .collect()
     }
 
-    /// Track which of this strategy's feeds are crossed, and cancel every open
+    /// Track which required books are crossed, and cancel every open
     /// order when one becomes crossed: prices from a book that cannot exist
     /// are not to be quoted against. The feed is invalid until it uncrosses,
     /// so no Actor quotes meanwhile. The question is asked of the feeds rather
@@ -744,9 +751,8 @@ impl StrategyEngine {
         };
         let mut changed = false;
         let mut newly_crossed = false;
-        let indices = self.feed_indices.in_engine(market_data);
-        for (was_crossed, index) in self.feeds_crossed.iter_mut().zip(indices) {
-            let crossed = index.is_some_and(|index| market_data.feeds.at(index).is_crossed());
+        let crossed_now = self.feed_indices.needed_books_crossed(market_data);
+        for (was_crossed, crossed) in self.feeds_crossed.iter_mut().zip(crossed_now) {
             if crossed != *was_crossed {
                 changed = true;
                 newly_crossed |= crossed;
@@ -782,7 +788,7 @@ impl StrategyEngine {
         )
     }
 
-    /// This strategy's feeds whose book is crossed, as of the last cycle.
+    /// Feeds whose required book was crossed at the last cycle.
     pub fn crossed_feeds(&self) -> &BTreeSet<InstrumentId> {
         &self.crossed_feeds
     }
@@ -842,6 +848,8 @@ impl StrategyEngine {
                 (&snapshots, &aggregate)
             }
         };
+        let with_empty = self.with_empty_books(books);
+        let books = &*with_empty;
         #[cfg(feature = "profiling")]
         let order_event_start = profile_start(self.profile.enabled());
         let prior_mode = self.strategy.state.mode;
@@ -947,6 +955,22 @@ impl StrategyEngine {
     ) -> Result<(StrategyEngineOrderEventCycle, Option<ActorOrderEvent>), OrderManagerError> {
         let timestamp = event.timestamp();
         let response_order_event = event.clone();
+        // Applying a cancel rejection clears replaced_by. A venue refusal
+        // routed to a superseded version also identifies the surviving quote.
+        let shared_cancel_refused = matches!(
+            &event,
+            OrderEvent::CancelRejected {
+                reason: monte_execution::RejectReason::VenueError(_)
+                    | monte_execution::RejectReason::RateLimited(_),
+                ..
+            }
+        ) && self
+            .order_manager
+            .live_order(event.internal_order_id())
+            .is_some_and(|order| {
+                order.replaced_by.is_some()
+                    && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
+            });
         let applied_order_event = self.order_manager.apply_order_event(event)?;
         let mut metrics = None;
         let mut fill_record = None;
@@ -1019,10 +1043,13 @@ impl StrategyEngine {
             // Marked before the Actors run, so a fill that takes drawdown past
             // a limit changes the mode they see.
             metrics = Some(self.mark_to_fair_value_from(fair_values, timestamp));
-            actor_order_event = Some(actor_order_event_from_execution(
-                applied_order_event,
-                &order,
-            ));
+            let mut actor_event = actor_order_event_from_execution(applied_order_event, &order);
+            if shared_cancel_refused {
+                // Only the Actor needs the recheck. Keep the actual refusal
+                // for rate-limit backoff, cancel policy and response records.
+                actor_event.event = ActorOrderEventKind::ModifyOvertaken;
+            }
+            actor_order_event = Some(actor_event);
         }
         let metrics =
             metrics.unwrap_or_else(|| self.mark_to_fair_value_from(fair_values, timestamp));
@@ -1046,6 +1073,7 @@ impl StrategyEngine {
         force_actor_evaluation: bool,
         trigger_type: ActionTriggerType,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
+        self.feed_indices.note_book_data(&self.market_data);
         let feeds_valid = self.feeds_valid();
         self.with_fair_values(|engine, fair_values| {
             engine.collect_cycle_from(
@@ -1123,8 +1151,12 @@ impl StrategyEngine {
             || side_block_released
             || self.strategy.state.mode != prior_mode
             || (feeds_valid && std::mem::take(&mut self.held_for_unseeded_feeds));
+        // A traded book can arrive after its valuation has settled. Wake
+        // only Actors on that instrument, even without a Signal change.
+        let first_books = self.feed_indices.take_first_books();
         if !feeds_valid
             || (!force_all
+                && first_books.is_empty()
                 && !self
                     .strategy
                     .actor_valuation_notifications_changed(notifications))
@@ -1204,11 +1236,12 @@ impl StrategyEngine {
         self.sync_resting_orders_if_dirty();
         #[cfg(feature = "profiling")]
         let actor_start = profile_start(self.profile.enabled());
-        let order_intents = self.strategy.collect_actor_intents_from_updates(
+        let order_intents = self.strategy.collect_actor_intents_from_updates_and_books(
             fair_values,
             books,
             notifications,
             force_all,
+            &first_books,
         );
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.actor_intents, actor_start);
@@ -1546,7 +1579,10 @@ impl StrategyEngine {
     fn aggregate_books(&mut self) -> BTreeMap<InstrumentId, BookEvent> {
         #[cfg(feature = "profiling")]
         let start = profile_start(self.profile.enabled());
-        let books = self.actor_books();
+        self.feed_indices.note_book_data(&self.market_data);
+        let mut books = self.actor_books();
+        let empty: Vec<_> = self.empty_books(&books).collect();
+        books.extend(empty);
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.aggregate_books, start);
         books
@@ -1902,6 +1938,10 @@ fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
             reason: reason.to_string(),
         },
         OrderEvent::CancelAccepted { .. } => ActorOrderEventKind::CancelAccepted,
+        OrderEvent::CancelRejected {
+            reason: monte_execution::RejectReason::ModifyOvertaken,
+            ..
+        } => ActorOrderEventKind::ModifyOvertaken,
         OrderEvent::CancelRejected { reason, .. } => ActorOrderEventKind::CancelRejected {
             reason: reason.to_string(),
         },

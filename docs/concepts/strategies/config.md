@@ -4,8 +4,11 @@
   immediately.
 - **Python derives `signals` and `feeds`:** build configs with `Strategy(...)`
   in Python rather than hand-editing the JSON graph.
-- **`feed_settings` caps level-book depth** (`max_book_depth_bps`) to trim
-  distant levels in memory without affecting order-by-order books.
+- **`feed_settings` sets per-instrument Engine feed policy**
+  (`max_book_depth_bps`, `seeding_mode`, `trades_lead_the_book`,
+  `caps_book_depth`) uniformly across `signal_sampling`, `strategy_simulation`,
+  and `monte_bot`, and says which books a Strategy can quote without
+  (`requires_book`).
 - **`trading_hours` gates quoting** in a named IANA time zone (e.g., US
   equities market hours) while keeping feeds and signals running.
 
@@ -181,6 +184,80 @@ Strategy(
     feed_settings={"COINBASE.ETHUSD": {"max_book_depth_bps": 200}},
 )
 ```
+
+### Feed policy overrides (live-to-replay parity)
+
+`feed_settings.<instrument>` also accepts three Engine feed policy overrides so
+offline `signal_sampling` and `strategy_simulation` replay with the same feed
+semantics as live `monte_bot`:
+
+| Field | Values | Meaning |
+| --- | --- | --- |
+| `seeding_mode` | `"default"`, `"immediate"`, `"wait_for_snapshot"` | Override how the feed becomes valid (`"immediate"` seeds on the first book update or non-empty snapshot; `"wait_for_snapshot"` requires a non-empty book snapshot). |
+| `trades_lead_the_book` | `true` / `false` | Override `SourceExchange::trades_lead_the_book` (whether arriving trades adjust the local book). On ATLAS, omit to gate adjustments by sequence, set `false` to disable them, or `true` to apply them unconditionally. |
+| `caps_book_depth` | `true` / `false` | Override `SourceExchange::caps_book_depth` (whether `max_book_depth_bps` trimming applies). |
+
+Precedence and batch rules:
+
+- **Live runs (`--live`, `--shadow-live`, `--live-sim`):** `runtime.json`
+  `feed_overrides.<instrument>` merges field-by-field on top of `strategy.json`
+  `feed_settings.<instrument>`, which overrides `SourceExchange` defaults.
+- **Multi-case batch simulations:** every strategy case sharing a feed
+  instrument must resolve to the same effective `seeding_mode`,
+  `trades_lead_the_book`, and `caps_book_depth` policy because cases share one
+  `MarketDataEngine`; conflicting policies fail before replay starts.
+
+### `archive_source` and `archive_channel`
+
+When replaying feeds archived by `envelope_archiver` under
+`MARKET_DATA_ROOT/external/`, `feed_settings` can also select which historical
+archive a feed reads from:
+
+- `archive_source`: `"native"` (built-in venue archive only) or `"external"`
+  (canonical live-envelope archive under `MARKET_DATA_ROOT/external/`). Omit to
+  use the default routing (`EXT*` instruments resolve from `external/`, built-in
+  venues from their native archives).
+- `archive_channel`: lowercase channel directory (`[a-z0-9_-]`, for example
+  `"bbo"`) inside `MARKET_DATA_ROOT/external/<exchange>/<symbol>/<channel>/`.
+  Valid only when `archive_source` is `"external"` (or omitted, which implies
+  `"external"`).
+
+See [External Feeds & Archiving](../../operations/external-feeds.md) for the
+full external ingest, archiving, and replay workflow.
+
+### `requires_book`
+
+Whether the Strategy needs the feed's book. Default `true`: while the book is
+unseeded or crossed the Strategy runs no Actor, and a newly crossed book
+cancels every order ([Feed Validity](../../architecture/feed-validity.md)).
+
+Set `false` for a book the Strategy can quote without:
+
+- its own venue's book when it is the only maker there, which is empty
+  before its first quote and again whenever it cancels them all;
+- a reference book its Signals fall back from when it has none or it is
+  crossed, such as consolidated equity quotes.
+
+```json
+"feed_settings": {
+  "KURU2.MONUSDC": { "requires_book": false }
+}
+```
+
+Such a book never holds the Strategy back or cancels its orders for being
+unseeded or crossed. An Actor quoting its instrument runs while it has no
+levels, against an empty book, once the feed has shown some book, even a
+snapshot with no levels; until then that Actor alone waits, so it never
+quotes a book it has not seen. A stale or gapped feed still holds the
+Strategy. See [A book the strategy does not
+need](../../architecture/feed-validity.md#a-book-the-strategy-does-not-need).
+
+Unlike the feed policy overrides above, cases in a batch simulation may set
+`requires_book` differently for a shared feed: it decides what each Strategy
+waits for, not how the shared `MarketDataEngine` builds the book.
+
+A sample takes the setting but ignores it: signal sampling holds nothing for
+feed validity.
 
 ## Trading hours
 

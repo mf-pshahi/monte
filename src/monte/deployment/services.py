@@ -346,11 +346,20 @@ def validate_deployment(
             errors.append("viewer_service.book_depth must be positive")
 
     seen_units: set[str] = set()
+    pendle_lob_unit: str | None = None
     seen_categories: dict[tuple[str, str], str] = {}
     for service in config.recorders:
         if service.unit_name in seen_units:
             errors.append(f"duplicate recorder unit {service.unit_name}")
         seen_units.add(service.unit_name)
+
+        if service.binary == "pendle_lob_recorder":
+            if pendle_lob_unit is not None:
+                errors.append(
+                    f"{pendle_lob_unit} and {service.name} both record PENDLELOB. "
+                    "Combine their instruments in one unit."
+                )
+            pendle_lob_unit = service.name
 
         category_recorder = CATEGORY_RECORDERS.get(service.binary)
         if category_recorder is not None:
@@ -837,6 +846,7 @@ CATEGORY_RECORDERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "bitget_recorder": ("BITGET_CATEGORY", SPOT_OR_PERP),
     "bybit_recorder": ("BYBIT_CATEGORY", SPOT_OR_PERP),
     "gate_recorder": ("GATE_CATEGORY", SPOT_OR_PERP),
+    "kalshi_recorder": ("KALSHI_CATEGORY", ("event", "perp")),
     "kucoin_recorder": ("KUCOIN_CATEGORY", SPOT_OR_PERP),
     "okx_recorder": ("OKX_CATEGORY", SPOT_OR_PERP),
     "databento_recorder": ("DATABENTO_DATASET", DATABENTO_DATASETS),

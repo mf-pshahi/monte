@@ -77,6 +77,8 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **KuCoin** | [✓](docs/venues/market-data/kucoin.md) | | Off-chain | Spot, perpetual | Levels |
 | **Lighter** | [✓](docs/venues/market-data/lighter.md) | [✓](docs/venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | **OKX** | [✓](docs/venues/market-data/okx.md) | [✓](docs/venues/order-entry/okx.md) | Off-chain | Spot, perpetual | Levels |
+| **Pendle V2 AMM (PENDLE)** | [✓](docs/venues/market-data/pendle.md) | | Monad | PT, YT (AMM) | Levels (from pool) |
+| **Pendle LOB** | [✓](docs/venues/market-data/pendle-lob.md) | | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | PT, YT (limit book) | Levels (images) |
 | **Polymarket** | [✓](docs/venues/market-data/polymarket.md) | [✓](docs/venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
 | **QFEX** | [✓](docs/venues/market-data/qfex.md) | [✓](docs/venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
 | **Travix** | [✓](docs/venues/market-data/travix.md) | [✓](docs/venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |
@@ -101,7 +103,7 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 
 - **Rust:** `1.95+` (see [Cargo.toml](Cargo.toml))
 - **Python:** `3.10+` (`3.12` recommended for research notebooks)
-- **Node.js:** optional, for [Data Dashboard](data-dashboard/README.md) and [LiveViewer](apps/live-viewer)
+- **Node.js:** optional, for [Data Dashboard](data-dashboard/README.md) and [LiveViewer UI tests](crates/live_viewer/tests)
 
 ### 1. Run the 5-Minute Local Quickstart (No Server, DB, or API Keys)
 
@@ -173,7 +175,7 @@ Follow the [Production Setup Guide](docs/operations/production-setup.md) to depl
 | `crates/` | Rust workspace: market data, feeds, signals, engine, actors, strategy, simulator, execution, venues, recorders, `signal_sampling`, `live_viewer`, and `runtime`. See [crates/README.md](crates/README.md). |
 | `src/monte/` | Python package for declarative signal/strategy configs, replay orchestration, model fitting, and deployment helpers. |
 | `apps/docs/` | VitePress documentation and hosted Signal Viewer demo site ([monte.trade](https://monte.trade)). |
-| `apps/live-viewer/` | Real-time browser UI for order-book ladders, strategy status, and operator controls. |
+| `crates/live_viewer/src/ui/` | Real-time browser UI for order-book ladders, strategy status, and operator controls. |
 | `data-dashboard/` | Web dashboard for market-data segment coverage and hourly market statistics. |
 | `docs/` | Comprehensive documentation covering concepts, architecture, venues, workflows, and operations. Start at [docs/README.md](docs/README.md). |
 | `examples/` | End-to-end Jupyter notebooks and local sampling/profiling scripts. |

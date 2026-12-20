@@ -297,9 +297,16 @@ impl Quoter {
         if resting_edge_bps < cancel_outward_edge_bps
             || (resting_edge_bps > cancel_inward_edge_bps
                 && improves_quote(side, resting.price, desired_price))
-            || resting.quantity > desired_quantity
+            || resting.remaining_quantity > desired_quantity
         {
-            self.reprice_side(ctx, side, desired_price, desired_quantity, intents);
+            self.reprice_side(
+                ctx,
+                side,
+                resting,
+                desired_price,
+                desired_quantity,
+                intents,
+            );
         }
     }
 
@@ -352,10 +359,17 @@ impl Quoter {
         &self,
         ctx: &ActorContext,
         side: Side,
+        resting: &RestingOrder,
         desired_price: f64,
         desired_quantity: f64,
         intents: &mut Vec<OrderIntent>,
     ) {
+        if !(self.post_only && post_only_price_crosses_book(ctx, side, desired_price))
+            && same_grid_value(resting.price, desired_price)
+            && same_grid_value(resting.remaining_quantity, desired_quantity)
+        {
+            return;
+        }
         // A new order cannot go out, and the old one is at a price the
         // strategy has moved away from, so it goes.
         if ctx.submits_muted_on(side) {
@@ -500,8 +514,14 @@ fn desired_resting_order<'c>(
     })
 }
 
+// Absolute tolerances can swallow an entire tick on small-price instruments.
+fn same_grid_value(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs())
+}
+
 fn same_quote(order: &RestingOrder, desired_price: f64, desired_quantity: f64) -> bool {
-    nearly_equal(order.price, desired_price) && nearly_equal(order.quantity, desired_quantity)
+    nearly_equal(order.price, desired_price)
+        && nearly_equal(order.remaining_quantity, desired_quantity)
 }
 
 fn nearly_equal(left: f64, right: f64) -> bool {

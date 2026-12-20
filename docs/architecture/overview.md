@@ -31,6 +31,7 @@ Key invariants:
   start in `Stopped` mode unless told otherwise.
 
 Deeper: [Packet Lifecycle](packet-lifecycle.md),
+[Deterministic Simulation Testing](deterministic-simulation-testing.md),
 [Object Configuration](object-configuration.md),
 [Market Data](../concepts/market-data.md), [Signals](../concepts/signals.md),
 [Strategies](../concepts/strategies/README.md).
@@ -208,7 +209,7 @@ before `t`, then all packets at `t`, then clock events at exactly `t`. A
 | Strategy simulation | Segments | `StrategyEngine` | Exchange simulator | Polls simulated order events, records actions and responses |
 | Shadow live | Core NATS | `StrategyEngine` | Local acknowledgements without fills | |
 | Live simulation | Core NATS | `StrategyEngine` | Exchange simulator (`--live-sim`) | Restamps traded-venue packets onto the local receive clock, isolates `strategy_id` (`_sim`), and wakes on latency expiry |
-| Live | Core NATS | `StrategyEngine` | Signed orders to each configured venue (KURU2, Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, or Coinbase; Kuru is retired) | Routes order requests through each venue's live adapter |
+| Live | Core NATS | `StrategyEngine` | Signed orders to each configured venue (KURU2, Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget, Bybit, or Coinbase; Kuru is retired) | Routes order requests through each venue's live adapter |
 
 - **Simulation runs many cases at once.** Batch cases share data decoding and
   signal evaluation; each owns its order state and simulated liquidity.
@@ -295,4 +296,4 @@ Each Rust crate's responsibility and the dependency rules between them are in
 | Add a **Market Data Venue / Recorder** | `crates/market_data/` + `crates/market_data_recorder/` + `crates/venues/`, `src/monte/market_data/catalog.py` ([New Market Data Sources](../checklists/new-market-data-source.md)) |
 | Add a **Live Order-Entry Venue** | `crates/venues/` + `crates/core/src/venue_capabilities.rs` + `crates/runtime/` ([New Trading Venues](../checklists/new-trading-venue.md)) |
 | Change **Deployment** scripts or systemd generation | `scripts/deployment/`, `src/monte/deployment/` |
-| Change **LiveViewer** or **Docs site** | `apps/live-viewer/`, `apps/docs/` |
+| Change **LiveViewer** or **Docs site** | `crates/live_viewer/`, `apps/docs/` |

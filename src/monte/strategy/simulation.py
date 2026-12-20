@@ -22,8 +22,8 @@ JsonObject = dict[str, Any]
 @dataclass(frozen=True)
 class SimulatorConfig:
     instrument: str
-    submit_latency_to_md_ms: int = 0
-    cancel_latency_to_md_ms: int = 0
+    submit_latency_to_md_ms: int
+    cancel_latency_to_md_ms: int
     modify_latency_to_md_ms: int | None = None
     fill_delta_vs_md_ms: int = 0
     # On a level venue, the share of a level's cancel that was ahead of an
@@ -40,6 +40,11 @@ class SimulatorConfig:
     # Lighter only: "premium" (default), "standard", or "plus". Adds Lighter's
     # speed bumps (and defaults Lighter's fee tier unless fees_bps overrides it).
     account_type: Literal["premium", "standard", "plus"] | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("submit_latency_to_md_ms", "cancel_latency_to_md_ms"):
+            if getattr(self, name) is None:
+                raise ValueError(f"{self.instrument}: {name} is required, use 0 for zero latency")
 
     def to_dict(self) -> JsonObject:
         payload: JsonObject = {

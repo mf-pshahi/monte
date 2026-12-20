@@ -1,10 +1,12 @@
 //! End-to-end Bitget recorder tests against a fake REST API and scripted WebSocket.
 
 use super::*;
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
-    with_recorder_env,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, reconnect_books,
+    reconnecting_socket, run_until_done, scripted_socket, segment_definition, segment_files,
+    serve_json, with_recorder_env,
 };
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataUpdatePayload, PublicTradeUpdate, SnapshotUpdate};
@@ -118,6 +120,71 @@ fn a_close_frame_ends_the_recorder() {
             );
         },
     );
+}
+
+/// A closed, then a reset connection are recovered without splitting a window, each loss
+/// unseeding the book until a new snapshot; then the recorder gives up on a venue that is down.
+/// Acknowledgements, pongs, pings and empty trade batches do not make a connection healthy.
+#[test]
+fn lost_connections_reconnect_in_process() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest_url = runtime.block_on(serve_json(|target, _| rest_response(target)));
+    let markets = [json!({"category": "spot", "symbol": "BTCUSDT"})];
+    // Record spot `BTCUSDT` `books50` from `ws_url`, check the root, and tell how it ended.
+    let record = |ws_url: &str, limit: &str, check: &mut dyn FnMut(&std::path::Path)| {
+        let vars = [
+            ("BITGET_REST_URL", Some(rest_url.as_str())),
+            ("BITGET_WS_URL", Some(ws_url)),
+            ("BITGET_SPOT_WS_URL", None),
+            ("BITGET_PERP_WS_URL", None),
+            ("BITGET_BOOK_CHANNEL", None),
+            ("BITGET_BOOK_CHANNELS", Some("books50")),
+            ("BITGET_CATEGORY", Some("spot")),
+            (RECONNECT_LIMIT_ENV, Some(limit)),
+        ];
+        let mut ended = None;
+        with_recorder_env("bitget_reconnect", &markets, &vars, |root| {
+            ended = Some(run_until_done(&runtime, run_from_env));
+            check(root);
+        });
+        ended.unwrap()
+    };
+    let now_ms = now_timestamp_ns().unwrap() / 1_000_000;
+    // A snapshot (`pseq` 0) or update, its bid at 49000 + `seq`.
+    let book = |seq: i64, pseq: i64| {
+        let action = if pseq == 0 { "snapshot" } else { "update" };
+        json!({
+            "action": action,
+            "arg": {"instType": "spot", "topic": "books50", "symbol": "BTCUSDT"},
+            "data": [{
+                "a": [["60000", "1"]], "b": [[(49_000 + seq).to_string(), "1"]],
+                "seq": seq, "pseq": pseq, "ts": (now_ms + seq).to_string()
+            }],
+            "ts": now_ms + seq
+        })
+    };
+    let first = frames([book(1000, 0), book(1005, 1000)]);
+    let second = frames([book(1006, 1005), book(2000, 0), book(2001, 2000)]);
+    let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
+    let socket = runtime.block_on(reconnecting_socket(1, Pace::Now, scripts));
+    let result = record(&socket.url, "3", &mut |root| {
+        let rows = reconnect_books(&root.join("market_data/bitget/spot/events/BTCUSDT"));
+        let first = ["Snapshot [50000.0]", "L2Update []", "Snapshot []"];
+        let second = ["Snapshot [51000.0]", "L2Update []", "Snapshot []"];
+        assert_eq!(rows, [first, second].concat());
+    });
+    assert_gave_up(result, &socket, 3, "failed to connect");
+
+    let arg = json!({"instType": "SPOT", "topic": "books50", "symbol": "BTCUSDT"});
+    let mut control = frames([json!({"event": "subscribe", "arg": arg})]);
+    control.push(Message::Text("pong".into()));
+    control.push(Message::Ping(Vec::new().into()));
+    let trades = json!({"instType": "SPOT", "topic": "publicTrade", "symbol": "BTCUSDT"});
+    let no_trades = frames([json!({"action": "update", "arg": trades, "data": [], "ts": 1})]);
+    let idle = (1, Hangup::Away, "closed by the venue");
+    assert_idle_unhealthy(&runtime, idle, vec![vec![], control, no_trades], |url| {
+        record(url, "1", &mut |_| {})
+    });
 }
 
 #[test]
@@ -1007,4 +1074,64 @@ fn sbe_books50_gap_keeps_books1_live_and_resubscribes_only_books50() {
         },
     );
     runtime.block_on(server).unwrap();
+}
+
+/// A consumer that subscribed after the venue snapshot sees updates, which never
+/// seed a Bitget feed, and seeds on the minute image.
+#[test]
+fn the_minute_image_is_published_live_as_a_whole_book() {
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+    with_recorder_env::<JsonValue>("bitget_minute_image_live", &[], &env, |root| {
+        let schema = include_str!("../../schemas/bitget_market_event.avsc");
+        let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+        let config = Config {
+            data_dir: root.join("bitget"),
+            spot_ws_url: "ws://127.0.0.1:1".to_owned(),
+            perp_ws_url: "ws://127.0.0.1:1".to_owned(),
+            book_channels: vec![BookChannel::Books1, BookChannel::Books50],
+            run_seconds: None,
+            segment_duration: None,
+            initial_lookback: Duration::from_secs(5),
+            avro_codec: crate::recorder_common::AvroCodecChoice::Null,
+            category: Some(Category::Perp),
+            markets: vec![MarketConfig {
+                category: Category::Perp,
+                venue_symbol: "ETHUSDT".to_owned(),
+                instrument_symbol: "ETHUSDTP".to_owned(),
+                instrument: "BITGET.ETHUSDTP".to_owned(),
+                definition_json: "{}".to_owned(),
+            }],
+        };
+        let mut app = CategoryApp::from_config(config, schema).unwrap().remove(0);
+        let recv_ns = now_timestamp_ns().unwrap();
+        let ms = recv_ns / 1_000_000;
+        for (action, seq, pseq, bid, asks) in [
+            ("snapshot", 100, 0, "1.1", json!([["1.2", "18.7"]])),
+            ("update", 101, 100, "1.0", json!([])),
+        ] {
+            let row = json!({"b": [[bid, "4.9"]], "a": asks, "seq": seq, "pseq": pseq, "ts": ms.to_string()});
+            let arg = json!({"instType": "usdt-futures", "topic": "books50", "symbol": "ETHUSDT"});
+            let frame = json!({"action": action, "arg": arg, "data": [row], "ts": ms});
+            app.handle_text(&frame.to_string(), recv_ns).unwrap();
+            app.flush_live().unwrap();
+        }
+        app.write_due_images(next_image_ns(recv_ns)).unwrap();
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while payloads.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let published = payloads.lock().unwrap();
+        let books = published.iter().map(|payload| {
+            let envelope = crate::live_consume::parse_market_data_envelope(payload);
+            let packet = envelope.unwrap().unwrap().packet.unwrap();
+            let book = packet.updates()[0].as_book_snapshot();
+            book.map(|book| (book.bids.len(), book.asks.len()))
+        });
+        let want = [Some((1, 1)), None, Some((2, 1))];
+        assert_eq!(books.collect::<Vec<_>>(), want, "snapshot, update, image");
+    });
 }

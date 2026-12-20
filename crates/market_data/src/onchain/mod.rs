@@ -9,6 +9,7 @@
 //! [`speculative`] publishes a second live stream channel from proposed
 //! blocks, with the same venue, to a book of its own.
 pub(crate) mod engine;
+pub(crate) mod event_stream;
 pub(crate) mod files;
 pub(crate) mod live;
 pub(crate) mod proposed_logs;
@@ -281,6 +282,17 @@ pub(crate) trait OnchainVenue {
         at: &BlockRef,
         timestamp_ns: i64,
     ) -> Result<Option<AvroValue>>;
+
+    /// Advance time-dependent books before the first block of a snapshot interval.
+    /// Existing subscribers skip recorder snapshots, so publish these changes separately.
+    fn live_boundary(
+        &self,
+        _state: &mut Self::State,
+        _timestamp_ns: i64,
+        _first_block: u64,
+    ) -> Vec<(usize, MarketDataUpdate)> {
+        Vec::new()
+    }
 
     /// Live-feed snapshot of `market`'s book, if the venue publishes one.
     fn live_snapshot(

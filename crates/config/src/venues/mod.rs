@@ -1,4 +1,5 @@
 pub(crate) mod binance;
+pub(crate) mod bitget;
 pub(crate) mod bybit;
 pub(crate) mod clmm;
 pub(crate) mod coinbase;
@@ -6,6 +7,7 @@ pub(crate) mod crystal;
 pub(crate) mod extended;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
+pub(crate) mod kalshi;
 pub(crate) mod kraken;
 pub(crate) mod kuru;
 pub(crate) mod lighter;
@@ -30,6 +32,7 @@ pub use binance::{
     BinanceCategoryConfig, BinanceNetworkConfig, BinanceVenueConfig, DEFAULT_BINANCE_API_KEY_ENV,
     DEFAULT_BINANCE_API_SECRET_ENV,
 };
+pub use bitget::{BitgetDeadManSwitchConfig, BitgetVenueConfig};
 pub use bybit::{
     BybitCategoryConfig, BybitNetworkConfig, BybitVenueConfig, DEFAULT_BYBIT_API_KEY_ENV,
     DEFAULT_BYBIT_API_SECRET_ENV,
@@ -40,6 +43,9 @@ pub use crystal::{CrystalNetworkConfig, CrystalVenueConfig};
 pub use extended::{DEFAULT_EXTENDED_API_KEY_ENV, ExtendedNetworkConfig, ExtendedVenueConfig};
 pub use hellotrade::{HelloTradeNetworkConfig, HelloTradeVenueConfig};
 pub use hyperliquid::{HyperliquidNetworkConfig, HyperliquidVenueConfig};
+pub use kalshi::{
+    DEFAULT_KALSHI_API_KEY_ENV, DEFAULT_KALSHI_PRIVATE_KEY_ENV, KalshiVenueConfig,
+};
 pub use kraken::{DEFAULT_KRAKEN_API_KEY_ENV, KrakenVenueConfig};
 pub use kuru::KuruVenueConfig;
 pub use lighter::{LighterNetworkConfig, LighterVenueConfig};

@@ -103,6 +103,8 @@ pub fn build_hyperliquid_live_venue(
         private_key_hex,
         account: Some(account),
         leverage,
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     })
     .map_err(|error| venue_error(error.to_string()))?;
     Ok((

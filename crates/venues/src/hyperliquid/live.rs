@@ -3,29 +3,30 @@
 //! Startup reads the market from `meta` (main-dex perps) or `outcomeMeta`
 //! (HIP-4 outcomes), checks that the configured instrument and tick fit it,
 //! cancels the orders the account already rests on it (see
-//! [`crate::resting_at_startup`]), sets cross-margin leverage for perps, and
+//! [`crate::resting_at_startup`]), and sets cross-margin leverage for perps.
+//! After subscribing to `orderUpdates` and `userFills`, it sweeps again and
 //! reads the account's position (`clearinghouseState` for perps,
-//! `spotClearinghouseState` for HIP-4 outcomes). It then opens the websocket
-//! and subscribes to the account's `orderUpdates` and `userFills`. From then
+//! `spotClearinghouseState` for HIP-4 outcomes). From then
 //! on, the worker sends the strategy's requests as signed `post`s on that
 //! socket, batched per flush (see [`super::orders`]), and turns replies,
 //! updates, and fills into order events. Nothing paces requests here: one over
 //! the venue's limits comes back as a rejection like any other.
 //!
-//! A replace is one `batchModify` entry that names the old order by cloid and
-//! gives the new order its own cloid: the venue cancels the one and rests the
-//! other, the order manager's parent and child (see [`super::orders`]).
+//! Each `batchModify` entry keeps the original cloid. Its reply gives
+//! the oid used to route subsequent fills and updates (see [`super::orders`]).
 //!
 //! Hyperliquid drops connections without notice, so a lost or silent one is
 //! recovered: the worker reconnects, cancels every order, and settles them
 //! from the venue's order status and fill history (see [`recovery`]).
 //! Anything the order state cannot account for is fatal, and so is a
-//! recovery that fails. On a fatal, and when the strategy drops the venue
-//! with orders open, the worker cancels them over the socket and then sweeps
-//! the coin over REST, so nothing is left resting while the strategy shuts
-//! down. Startup also arms Hyperliquid's `scheduleCancel` dead-man switch
-//! (when the account meets Hyperliquid's volume threshold), refreshes it on
-//! the heartbeat loop, and disarms it only after a clean sweep.
+//! recovery that fails. On a fatal or shutdown the worker cancels its
+//! open orders over the socket and sweeps the coin over REST. A sweep
+//! cannot rule out a late placement. Each startup
+//! reconciles visible orders and the current position afresh.
+//! Startup also arms Hyperliquid's `scheduleCancel` dead-man switch
+//! unless disabled by configuration or a permitted refusal, refreshes it on
+//! the heartbeat loop, and disarms it only after a clean sweep with no
+//! pending reconciliation.
 
 mod recovery;
 
@@ -47,8 +48,10 @@ use monte_core::InstrumentId;
 use monte_execution::{ExecutionError, OrderEvent};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, sleep};
@@ -73,16 +76,46 @@ const DEAD_MAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// No frame at all for this long, pongs included, means the connection is
 /// dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(50);
+/// An unanswered post can leave fills waiting for an oid even on a
+/// healthy socket. Reconnect and settle it from history after 15 seconds.
+const POST_TIMEOUT_NS: u64 = 15_000_000_000;
 /// How long a closing cancel-all waits for its reply.
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 type DeadManRefreshFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
-/// Hyperliquid rejects `scheduleCancel` on accounts below $1M cumulative
-/// volume. When this specific error occurs at startup, disable the dead-man
-/// switch with a warning rather than blocking low-volume/testnet accounts.
-fn is_volume_gate_error(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("enough volume traded")
+/// How the session manages the Hyperliquid dead-man switch at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmsRefusalPolicy {
+    /// Require a successful arm.
+    Strict,
+    /// By default, tolerate explicit volume and request budget refusals.
+    /// Remember them for later sessions on the same network and account.
+    Warn,
+    /// Never send scheduleCancel for this session.
+    Off,
+}
+
+impl DmsRefusalPolicy {
+    fn from_env() -> Self {
+        match std::env::var("MONTE_HL_DMS_REFUSAL_POLICY").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("warn") => Self::Warn,
+            Ok("off") => Self::Off,
+            _ => Self::Strict,
+        }
+    }
+}
+
+// The account is the normalized traded address, which can differ from the signer.
+static DMS_REFUSALS: Mutex<BTreeSet<(bool, String)>> = Mutex::new(BTreeSet::new());
+
+fn is_dms_refusal(reply: &Value) -> bool {
+    reply["status"] == "err"
+        && reply["response"].as_str().is_some_and(|reason| {
+            let reason = reason.to_ascii_lowercase();
+            reason.contains("enough volume traded")
+                || reason.contains("too many cumulative requests")
+        })
 }
 
 /// Everything the venue needs to trade one Hyperliquid main-dex perp or HIP-4
@@ -108,6 +141,12 @@ pub struct HyperliquidLiveConfig {
     /// on the account, so every order is margined at it. Must be `None` for
     /// fully-collateralized HIP-4 outcomes.
     pub leverage: Option<u32>,
+    /// Skip the startup arm and run this session without the dead-man switch
+    /// regardless of the refusal policy.
+    pub skip_dead_man_arm: bool,
+    /// Pin the dead-man-switch refusal policy for this venue; `None` resolves
+    /// from env `MONTE_HL_DMS_REFUSAL_POLICY` at session build (default `warn`).
+    pub dms_refusal_policy: Option<DmsRefusalPolicy>,
 }
 
 /// Check the account, open the session, and start the venue. Sends no order.
@@ -204,44 +243,47 @@ fn start(
         &account,
         now_timestamp_ns(),
     );
-    cancel_resting_at_startup(
-        &mut RestingHyperliquidOrders {
-            runtime,
-            rest: &rest,
-            orders: &mut orders,
-        },
-        "Hyperliquid",
-    )
-    .map_err(|error| error.message().to_owned())?;
-    let (socket, dms_enabled) = runtime.block_on(async {
+    let sweep = |orders: &mut HyperliquidOrders| {
+        cancel_resting_at_startup(
+            &mut RestingHyperliquidOrders {
+                runtime,
+                rest: &rest,
+                orders,
+            },
+            "Hyperliquid",
+        )
+        .map_err(|error| error.message().to_owned())
+    };
+    sweep(&mut orders)?;
+    let mut updates = Vec::new();
+    let socket = runtime.block_on(async {
         if let Some(leverage) = config.leverage {
             rest.set_leverage(&mut orders, leverage).await?;
         }
-        // Nothing rests yet, so nothing can move the position before the
-        // session opens.
-        orders.set_position(rest.position(&orders).await?);
         rest.log_request_budget().await;
-        let socket = open_session(&config.websocket_url, &rest.account).await?;
-        let dms_enabled = match rest
-            .schedule_cancel(&mut orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
+        open_session(&config.websocket_url, &rest.account, |message| {
+            if message["channel"] == "orderUpdates" {
+                updates.push(message);
+            }
+        })
+        .await
+    })?;
+    for update in updates {
+        orders
+            .on_text(&update.to_string(), now_timestamp_ns())
+            .map_err(|error| error.to_string())?;
+    }
+    // An order from an earlier process may become visible during startup.
+    // Sweep again after subscribing, then take the position as our baseline.
+    sweep(&mut orders)?;
+    let dms_enabled = runtime.block_on(async {
+        orders.set_position(rest.position(&orders).await?);
+        rest.arm_at_startup(&mut orders, &config)
             .await
-        {
-            Ok(()) => true,
-            Err(error) if is_volume_gate_error(&error) => {
-                eprintln!(
-                    "WARNING: Hyperliquid dead-man switch disabled because account is below \
-                     Hyperliquid's cumulative volume threshold ({error}); relying on process \
-                     liveness and alerting"
-                );
-                false
-            }
-            Err(error) => {
-                return Err(format!("cannot arm Hyperliquid dead-man switch: {error}"));
-            }
-        };
-        Ok::<(Socket, bool), String>((socket, dms_enabled))
+            .map_err(|error| format!("cannot arm Hyperliquid dead-man switch: {error}"))
     })?;
     Ok(Session {
+        settling_orders: false,
         websocket_url: config.websocket_url,
         rest,
         limits,
@@ -258,6 +300,8 @@ fn start(
 }
 
 struct Session {
+    /// Keep the dead-man switch armed if settlement is interrupted.
+    settling_orders: bool,
     websocket_url: String,
     rest: Rest,
     limits: RecoveryLimits,
@@ -283,6 +327,20 @@ impl Session {
                 Err(end) => end,
             };
         }
+        // Signing can fail after draining queues but before any write.
+        let unsent = self.orders.reject_unsent(now_timestamp_ns());
+        self.output.emit_all(unsent);
+        // Fatal errors and a dropped command channel can bypass recover().
+        // An empty sweep cannot settle a placement that might still arrive.
+        let unresolved = self.settling_orders
+            || !self.orders.unexpected_oids().is_empty()
+            || self.orders.has_unresolved_transmission();
+        if unresolved && self.orders.has_open_orders() {
+            eprintln!(
+                "Hyperliquid stopping with unresolved orders: {}",
+                self.orders.unsettled_orders()
+            );
+        }
         // No `open` update comes after this, so the accepts waiting for one
         // are written without it.
         self.orders.release_all_venue_times();
@@ -291,12 +349,8 @@ impl Session {
             SessionEnd::Disconnected(_) => unreachable!("recovered above"),
             SessionEnd::Shutdown => {
                 // Graceful shutdown cancels each order; this catches any left.
-                let clean = if self.orders.has_open_orders() {
-                    self.cancel_everything(true).await
-                } else {
-                    true
-                };
-                if clean {
+                let clean = self.cancel_everything(true).await;
+                if clean && !unresolved {
                     self.disarm_dead_man_switch().await;
                 }
                 let _ = self.socket.close(None).await;
@@ -306,7 +360,7 @@ impl Session {
                 self.output.stop(error);
                 self.untimed.drain(&self.output);
                 let clean = self.cancel_everything(connected).await;
-                if clean {
+                if clean && !unresolved {
                     self.disarm_dead_man_switch().await;
                 }
                 // Requests already queued are dropped; the venue refuses more.
@@ -323,6 +377,14 @@ impl Session {
         );
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            // Check before flushing any strategy request, including on the first
+            // iteration after startup or recovery.
+            if !self.orders.unexpected_oids().is_empty() {
+                return disconnected(format!(
+                    "unexpected open orders {:?}",
+                    self.orders.unexpected_oids()
+                ));
+            }
             if let Err(end) = self.flush().await {
                 return end;
             }
@@ -335,15 +397,27 @@ impl Session {
             let now = now_timestamp_ns();
             self.orders.release_due_venue_times(now);
             self.emit_venue_times();
-            let accept_due = self.orders.next_accept_due();
-            let accept_wait = async move {
-                match accept_due {
+            let post_due = self
+                .orders
+                .oldest_post_sent()
+                .map(|sent| sent.saturating_add(POST_TIMEOUT_NS));
+            if post_due.is_some_and(|due| now >= due) {
+                return disconnected("Hyperliquid post reply timed out".to_owned());
+            }
+            let next_due = self
+                .orders
+                .next_accept_due()
+                .into_iter()
+                .chain(post_due)
+                .min();
+            let deadline = async move {
+                match next_due {
                     Some(due) => sleep(Duration::from_nanos(due.saturating_sub(now))).await,
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
-                () = accept_wait => {}
+                () = deadline => {}
                 frame = self.socket.next() => {
                     if let Err(end) = self.on_frame(frame).await {
                         return end;
@@ -354,7 +428,27 @@ impl Session {
                         self.on_command(command);
                         // Take whatever else is already queued, so requests
                         // the strategy sent together go out as one batch.
+                        // Flush first if a buffered replace targets an order
+                        // still waiting to be sent, so pipelined replaces do
+                        // not reject their own unsent parent while in-flight
+                        // capacity is available.
                         while let Ok(command) = self.commands.try_recv() {
+                            if matches!(
+                                &command,
+                                WorkerCommand::Replace(req)
+                                    if self.orders.has_unsent_order(&req.cancel.internal_order_id)
+                            ) && let Err(end) = self.flush().await
+                            {
+                                self.output.answered_locally(&command);
+                                self.output.emit_all(command.rejected(
+                                    now_timestamp_ns(),
+                                    monte_execution::RejectReason::NotSent(
+                                        "Hyperliquid connection lost before replace was sent"
+                                            .to_owned(),
+                                    ),
+                                ));
+                                return end;
+                            }
                             self.on_command(command);
                         }
                     }
@@ -454,13 +548,14 @@ impl Session {
         else {
             return Ok(());
         };
-        let events = self
-            .orders
-            .on_text(&text, now_timestamp_ns())
-            .map_err(|error| SessionEnd::Fatal {
-                error,
-                connected: true,
-            })?;
+        self.apply_update(&text).map_err(|error| SessionEnd::Fatal {
+            error,
+            connected: true,
+        })
+    }
+
+    fn apply_update(&mut self, text: &str) -> Result<(), ExecutionError> {
+        let events = self.orders.on_text(text, now_timestamp_ns())?;
         self.emit_venue_times();
         self.output.emit_all(events);
         Ok(())
@@ -488,6 +583,7 @@ impl Session {
                 connected: true,
             })?;
         for post in posts {
+            self.orders.mark_sending(post.id);
             // Signing is done: the time is the write's alone. The reply is
             // the venue's answer, timed as each event is.
             let started = now_timestamp_ns();
@@ -515,7 +611,14 @@ impl Session {
         } else {
             Err("connection lost".to_owned())
         };
-        match self.rest.cancel_resting(&mut self.orders).await {
+        let sweep = async {
+            let visible = self.rest.cancel_resting(&mut self.orders).await?;
+            if visible != 0 && !self.rest.open_orders().await?.is_empty() {
+                return Err("openOrders still contains orders after shutdown cancels".to_owned());
+            }
+            Ok::<(), String>(())
+        };
+        match sweep.await {
             Ok(()) => true,
             Err(error) => {
                 let socket = on_socket.err().unwrap_or_else(|| "cancelled".to_owned());
@@ -568,18 +671,48 @@ impl Session {
         }
     }
 
-    /// Cancel every open order over the socket and wait for the reply.
+    /// Cancel every open order over the socket and wait for each reply.
     async fn cancel_all_on_socket(&mut self) -> Result<(), String> {
-        let Some((id, post)) = self.orders.cancel_all_post(now_timestamp_ns())? else {
-            return Ok(());
-        };
-        send_text(&mut self.socket, post).await?;
-        let reply = expect_post_reply(&mut self.socket, id, CANCEL_ALL_TIMEOUT).await?;
-        if reply["response"]["payload"]["status"] != "ok" {
-            return Err(format!("Hyperliquid cancel-all failed: {reply}"));
+        let mut first_error = None;
+        for (id, post, count) in self.orders.cancel_all_posts(now_timestamp_ns())? {
+            send_text(&mut self.socket, post).await?;
+            let reply = expect_post_reply(&mut self.socket, id, CANCEL_ALL_TIMEOUT, |_| {}).await?;
+            if let Err(error) = check_cancel_reply(&reply, count) {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
+}
+
+fn check_cancel_reply(reply: &Value, count: usize) -> Result<(), String> {
+    let payload = &reply["response"]["payload"];
+    if payload["status"] != "ok" {
+        return Err(format!("Hyperliquid refused the cancel-all: {reply}"));
+    }
+    check_cancel_statuses(&payload["response"], count)
+}
+
+/// MissingOrder can mean the cancel overtook the placement. Both it and
+/// success allow reconciliation to proceed, but neither settles an order.
+fn check_cancel_statuses(response: &Value, count: usize) -> Result<(), String> {
+    let statuses = response["data"]["statuses"]
+        .as_array()
+        .filter(|statuses| statuses.len() == count)
+        .ok_or_else(|| format!("Hyperliquid malformed cancel reply: {response}"))?;
+    for status in statuses {
+        if status != "success"
+            && !status["error"].as_str().is_some_and(|error| {
+                error.contains("already canceled") || error.contains("never placed")
+            })
+        {
+            return Err(format!("Hyperliquid cancel failed: {status}"));
+        }
+    }
+    Ok(())
 }
 
 /// Build a Hyperliquid `scheduleCancel` L1 action. Passing `Some(trigger_ms)`
@@ -596,7 +729,11 @@ pub(crate) fn schedule_cancel_action(trigger_ms: Option<u64>) -> Wire {
 }
 
 /// Connect and subscribe to the account's order updates and fills.
-async fn open_session(url: &str, account: &str) -> Result<Socket, String> {
+async fn open_session(
+    url: &str,
+    account: &str,
+    mut on_update: impl FnMut(Value),
+) -> Result<Socket, String> {
     let mut socket = connect(url).await?;
     for kind in ["orderUpdates", "userFills"] {
         let subscribe =
@@ -618,7 +755,7 @@ async fn open_session(url: &str, account: &str) -> Result<Socket, String> {
                         message["data"]
                     ));
                 }
-                _ => {}
+                _ => on_update(message),
             }
         }
         Ok(())
@@ -627,14 +764,20 @@ async fn open_session(url: &str, account: &str) -> Result<Socket, String> {
     Ok(socket)
 }
 
-/// Read until the reply to post `id`, skipping everything else.
-async fn expect_post_reply(socket: &mut Socket, id: u64, limit: Duration) -> Result<Value, String> {
+/// Forward intervening account updates while waiting for the post reply.
+async fn expect_post_reply(
+    socket: &mut Socket,
+    id: u64,
+    limit: Duration,
+    mut on_update: impl FnMut(Value),
+) -> Result<Value, String> {
     within(limit, "a post reply", async {
         loop {
             let message = next_json(socket, VENUE).await?;
             if message["channel"] == "post" && message["data"]["id"].as_u64() == Some(id) {
                 return Ok(message["data"].clone());
             }
+            on_update(message);
         }
     })
     .await
@@ -677,7 +820,10 @@ impl Rest {
 
     /// Post an already-signed `/exchange` body and check `"status": "ok"`.
     async fn send_exchange_body(&self, body: String) -> Result<Value, String> {
-        let reply = self.post("exchange", body).await?;
+        Self::exchange_response(self.post("exchange", body).await?)
+    }
+
+    fn exchange_response(reply: Value) -> Result<Value, String> {
         if reply["status"] != "ok" {
             return Err(format!(
                 "Hyperliquid refused the action: {}",
@@ -698,6 +844,38 @@ impl Rest {
         self.send_exchange_body(body).await
     }
 
+    async fn arm_at_startup(
+        &self,
+        orders: &mut HyperliquidOrders,
+        config: &HyperliquidLiveConfig,
+    ) -> Result<bool, String> {
+        let policy = config
+            .dms_refusal_policy
+            .unwrap_or_else(DmsRefusalPolicy::from_env);
+        if config.skip_dead_man_arm || policy == DmsRefusalPolicy::Off {
+            return Ok(false);
+        }
+        let key = (config.mainnet, self.account.clone());
+        if policy == DmsRefusalPolicy::Warn && DMS_REFUSALS.lock().unwrap().contains(&key) {
+            return Ok(false);
+        }
+        // Transport and decoding errors can include the response body. Only a
+        // decoded exchange refusal may disable the switch.
+        let reply = self
+            .schedule_cancel_reply(orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
+            .await?;
+        if policy == DmsRefusalPolicy::Warn && is_dms_refusal(&reply) {
+            DMS_REFUSALS.lock().unwrap().insert(key);
+            eprintln!(
+                "WARNING: Hyperliquid dead-man switch disabled for account {} after scheduleCancel refusal: {}",
+                self.account, reply["response"]
+            );
+            return Ok(false);
+        }
+        Self::exchange_response(reply)?;
+        Ok(true)
+    }
+
     /// Arm (`Some(timeout)`) or disarm (`None`) Hyperliquid's `scheduleCancel`
     /// dead-man switch.
     pub(super) async fn schedule_cancel(
@@ -705,11 +883,18 @@ impl Rest {
         orders: &mut HyperliquidOrders,
         timeout: Option<Duration>,
     ) -> Result<(), String> {
-        let trigger_ms =
-            timeout.map(|d| (now_timestamp_ns() / 1_000_000).saturating_add(d.as_millis() as u64));
-        self.exchange(orders, schedule_cancel_action(trigger_ms))
-            .await
-            .map(|_| ())
+        Self::exchange_response(self.schedule_cancel_reply(orders, timeout).await?).map(|_| ())
+    }
+
+    async fn schedule_cancel_reply(
+        &self,
+        orders: &mut HyperliquidOrders,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let now = now_timestamp_ns();
+        let trigger_ms = timeout.map(|d| (now / 1_000_000).saturating_add(d.as_millis() as u64));
+        let body = orders.exchange_body(schedule_cancel_action(trigger_ms), now)?;
+        self.post("exchange", body).await
     }
 
     /// The market's units and optional mid price (perps only), after checking
@@ -871,7 +1056,9 @@ impl Rest {
     }
 
     /// Cancel `oids` on the coin by the venue's order IDs. An order already
-    /// gone is not an error.
+    /// gone is not an error. Every chunk is attempted even if an earlier chunk
+    /// reports an error, so a single failure does not leave later chunks
+    /// resting on the book.
     async fn cancel_oids(
         &self,
         orders: &mut HyperliquidOrders,
@@ -881,41 +1068,66 @@ impl Rest {
             return Ok(());
         }
         let asset = u64::from(orders.units().asset);
-        let cancels = oids
-            .iter()
-            .map(|oid| Wire::Map(vec![("a", Wire::UInt(asset)), ("o", Wire::UInt(*oid))]))
-            .collect();
-        let action = Wire::Map(vec![
-            ("type", Wire::str("cancel")),
-            ("cancels", Wire::Array(cancels)),
-        ]);
-        let response = self.exchange(orders, action).await?;
-        if let Some(statuses) = response["data"]["statuses"].as_array() {
-            for status in statuses {
-                if let Some(error) = status["error"].as_str()
-                    && !error.contains("already canceled")
-                    && !error.contains("never placed")
-                {
-                    return Err(format!("Hyperliquid cancel failed: {error}"));
-                }
+        let mut first_error = None;
+        for chunk in oids.chunks(super::orders::MAX_BATCH_SIZE) {
+            let cancels = chunk
+                .iter()
+                .map(|oid| Wire::Map(vec![("a", Wire::UInt(asset)), ("o", Wire::UInt(*oid))]))
+                .collect();
+            let action = Wire::Map(vec![
+                ("type", Wire::str("cancel")),
+                ("cancels", Wire::Array(cancels)),
+            ]);
+            if let Err(error) = self
+                .exchange(orders, action)
+                .await
+                .and_then(|response| check_cancel_statuses(&response, chunk.len()))
+            {
+                first_error.get_or_insert(error);
             }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
-    /// Cancel everything the account rests on the coin.
-    async fn cancel_resting(&self, orders: &mut HyperliquidOrders) -> Result<(), String> {
+    /// Cancel orders observed on the coin through either stream. Count all
+    /// visible rows so only a fresh, empty account snapshot can disarm.
+    async fn cancel_resting(&self, orders: &mut HyperliquidOrders) -> Result<usize, String> {
         let coin = orders.units().coin.clone();
-        let oids: Vec<u64> = self
-            .open_orders()
-            .await?
-            .iter()
-            .filter(|order| order["coin"] == coin.as_str())
-            .filter_map(|order| order["oid"].as_u64())
-            .collect();
+        let mut oids = Vec::new();
+        let mut malformed = false;
+        let snapshot = self.open_orders().await;
+        for order in snapshot.iter().flatten() {
+            match order["coin"].as_str() {
+                Some(name) if name == coin => match order["oid"].as_u64() {
+                    Some(oid) => oids.push(oid),
+                    None => malformed = true,
+                },
+                Some(name) if !name.trim().is_empty() => {}
+                _ => malformed = true,
+            }
+        }
+        // A failed or lagging snapshot must not prevent cancellation of an
+        // unexpected order reported on the WebSocket.
+        if !orders.unexpected_oids().is_empty() {
+            oids.extend(orders.unexpected_oids().iter().copied());
+            oids.sort_unstable();
+            oids.dedup();
+        }
         self.cancel_oids(orders, &oids).await?;
-        eprintln!("Hyperliquid cancelled {} resting {coin} orders", oids.len());
-        Ok(())
+        let visible = snapshot?.len();
+        if malformed {
+            return Err("Hyperliquid openOrders missing coin or venue order ID".to_owned());
+        }
+        if !oids.is_empty() {
+            eprintln!(
+                "Hyperliquid requested cancellation of {} resting {coin} orders",
+                oids.len()
+            );
+        }
+        Ok(visible)
     }
 }
 
@@ -967,6 +1179,12 @@ impl RestingAtStartup for RestingHyperliquidOrders<'_> {
             .collect();
         self.runtime
             .block_on(self.rest.cancel_oids(self.orders, &oids))
-            .map_err(ExecutionError::new)
+            .map_err(ExecutionError::new)?;
+        if oids.len() != resting.len() {
+            return Err(ExecutionError::new(
+                "Hyperliquid openOrders missing venue order ID",
+            ));
+        }
+        Ok(())
     }
 }

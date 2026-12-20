@@ -37,6 +37,7 @@ Related docs:
   - [Several Venues](#several-venues)
 - [Advanced Options](#advanced-options)
   - [Proposed Blocks](#proposed-blocks)
+  - [Per-Feed Overrides And Custom Feeds](#per-feed-overrides-and-custom-feeds)
   - [Venues](#venues)
   - [Busy Polling And CPU Pinning](#busy-polling-and-cpu-pinning)
 - [Outputs & Logging](#outputs-logging)
@@ -83,7 +84,7 @@ Key guarantees:
 | --- | --- | --- |
 | Shadow | `--shadow-live` | Never sent. A local client acknowledges them. |
 | Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling (order-book price-time priority), latencies, and venue fees. |
-| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Lighter's, Polymarket's, or Travix's REST API. |
+| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bitget's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Kalshi's, Lighter's, Polymarket's, or Travix's REST API. |
 
 - All three live-stream modes share the runtime config, signal graph, actor
   logic, post-trade action records, and `VenueEventLoop::process_live_packet`
@@ -91,8 +92,8 @@ Key guarantees:
 - All start in `Stopped` unless `--initial-strategy-mode normal` is passed.
 - There is no per-venue flag: `--live` reads each venue's `type` from
   `runtime.json` (`Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`,
-  `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`,
-  `Polymarket`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
+  `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`,
+  `Coinbase`, `Polymarket`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
 
 ## Shadow Mode
 
@@ -128,10 +129,13 @@ md.okx.xauusdtp.default
 ```
 
 When overriding subjects, each feed must match **exactly one** channel and
-subject, or startup refuses. On-chain venues publish both `default` and
-`proposed`, so `md.>` or `md.kuru2.*.*` would deliver a KURU2 feed twice — name
-the channel explicitly (`md.kuru2.*.default`). Likewise, avoid overlapping
-subjects such as `md.okx.>` alongside `md.*.*.default`.
+subject, or startup refuses. Multi-channel feeds — on-chain venues publishing
+`default` and `proposed`, and any instrument configured with a custom
+`feed_overrides.<instrument>.channel` (such as an external `.bbo` stream) —
+reject channel wildcards such as `md.>` or `md.kuru2.*.*`; name the channel
+explicitly (`md.kuru2.*.default`, `md.binance.*.bbo`). Likewise, avoid
+overlapping subjects such as `md.okx.>` alongside `md.*.*.default`. See
+[Per-Feed Overrides And Custom Feeds](#per-feed-overrides-and-custom-feeds).
 
 ### Smoke Test
 
@@ -174,10 +178,14 @@ target/release/monte_bot \
   --initial-strategy-mode normal
 ```
 
-Optional `--sim-config` JSON (defaults to `50 ms` order latencies, `0 ms` fill
-delta, backlog recovery disabled, and each venue's default maker/taker fees in
-`bps` — passive resting-order vs. aggressive spread-crossing fees, where
-`1 bps = 0.01%` — from `monte_venues::fees` when omitted):
+Pass a JSON file with `--sim-config`. Every simulated instrument requires
+submit and cancel latencies. Set them globally with
+`default_submit_latency_to_md_ms` and `default_cancel_latency_to_md_ms` or
+per instrument under `simulators`. Per-instrument values override each
+default independently. Use `0` explicitly for zero latency.
+
+Fill delta defaults to `0 ms`, backlog recovery is disabled by default, and
+maker/taker fees default to each venue's rates in `bps` from `monte_venues::fees`.
 
 ```json
 {
@@ -268,9 +276,11 @@ are uniform across venues:
 | `COINBASE_API_KEY_NAME` | Coinbase | Yes, or `api_key_name_env` | |
 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` | OKX | Yes, or `api_*_env` | |
 | `BINANCE_API_KEY`, `BINANCE_API_SECRET` | Binance | Yes, or `api_*_env` | |
+| `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Bitget | Yes, or `api_*_env` | |
 | `BASED_API_KEY`, `BASED_API_SECRET` | Based | Yes, or `api_*_env` | |
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | Bybit | Yes, or `api_*_env` | |
 | `QFEX_API_KEY`, `QFEX_API_SECRET` | QFEX | Yes, or `api_*_env` | |
+| `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PEM` | Kalshi | Yes, or `*_env` | Ed25519 or RSA PEM private key |
 | `RPC_URL` (or `<CHAIN>_RPC_URL`) | Kuru2, Crystal, Univ3, Univ4 | Yes (`https://` required; `RPC_URL` on Monad, or `ETHEREUM_RPC_URL` / `HYPEREVM_RPC_URL` / `BASE_RPC_URL` / `ARBITRUM_RPC_URL` / `ELYSIUM_RPC_URL` for non-Monad Univ3/Univ4) | |
 | `RECONCILE_RPC_URL` | Kuru2 | Yes (`https://`, independent host from `RPC_URL`; optional with `--disable-kuru2-reconcile`) | |
 | `MAX_FEE_PER_GAS_WEI` | Kuru2, Crystal, Univ3, Univ4 | No | `eth_gasPrice`, capped at 500 gwei |
@@ -287,8 +297,8 @@ are uniform across venues:
   `COINBASE_API_KEY_NAME` and `STRATEGY_PRIVATE_KEY` (the CDP private key);
   Polymarket needs `STRATEGY_PRIVATE_KEY` (Polygon EVM key) and
   `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`;
-  OKX, Based, Binance, Bybit, and QFEX use their own API credential variables instead of
-  `STRATEGY_PRIVATE_KEY`.
+  OKX, Based, Binance, Bitget, Bybit, QFEX, and Kalshi use their own API credential variables
+  instead of `STRATEGY_PRIVATE_KEY`.
 - **Monad gas fees** (`gas_limit * min(max_fee, base_fee + priority_fee)`):
   - Neither gas variable set: `max_fee` follows `eth_gasPrice` (refreshed every
     second), capped at a 500 gwei default ceiling, and `priority_fee` defaults
@@ -348,7 +358,7 @@ are uniform across venues:
 A run that terminates without landing its cancels (for example, a fatal venue
 error while RPC is down) can leave orders resting on the book. Before trading on
 KURU2, Crystal, Aftermath Perps, HelloTrade, Hyperliquid, Kraken, Lighter, ATLAS, Based, Extended,
-OKX, Binance, Bybit, Coinbase, Travix, or Polymarket, startup:
+OKX, Binance, Bitget, Bybit, Coinbase, Travix, or Polymarket, startup:
 
 - cancels every order its account rests in the strategy's market (on ATLAS,
   only the orders this writer placed on its nonce channel);
@@ -407,7 +417,7 @@ flat (zero-position) baseline, and any balance above or below it is your long
 or short position:
 
 - **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
-  Binance perps, Bybit linear, Travix): account position in the instrument.
+  Binance perps, Bitget, Bybit linear, Travix): account position in the instrument.
 - **Spot & outcomes** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
   spot, Coinbase, Polymarket, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
   (the base balance held when flat):
@@ -425,7 +435,8 @@ or short position:
 The read uses the same venue queries as wallet balances (HelloTrade
 `account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Lighter
 `account`, ATLAS `getBalances` and `getPositions`, Extended `balance` / `positions` / `spot/balances`, OKX `balance` /
-`positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bybit
+`positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bitget
+`account/assets` and `position/current-position`, Bybit
 `wallet-balance` and `position/list`, Coinbase `accounts`, Polymarket
 `/balance-allowance`, Travix
 `account/balance` and `position`, Aftermath Perps
@@ -456,7 +467,9 @@ KURU2.WETHUSDC: starting from the account's position 0.006
   authorized on one account (through Relay, trading key and funds are separate;
   see [Kuru2 Live](../venues/order-entry/kuru2.md)). Coinbase locks both the
   CDP `api_key_name` and the account's portfolio ID (`retail_portfolio_id`),
-  since multiple CDP API keys can share one Coinbase portfolio.
+  since multiple CDP API keys can share one Coinbase portfolio. OKX, Binance,
+  Bybit, and Bitget lock both the hashed API key and the account, since one
+  account can hold several API keys.
 
 ### Several Venues
 
@@ -491,6 +504,8 @@ In this example, KURU2 uses Relay so both venues can sign with
   Kraken, Lighter, ATLAS, Extended, Coinbase, Travix, and Polymarket never share keys. Validation checks `private_key_env`
   names (default `STRATEGY_PRIVATE_KEY`), and startup checks resolved keys
   before locking. Put all keys in the strategy's single `secrets.env`.
+- **One account per Bitget venue:** before any venue is built, startup reads
+  the account `uid` of each Bitget key and refuses two venues on one account.
 - **Sequential startup:** venues initialize in list order (checks, wallet lock,
   resting-order cancels, position read). Any failure leaves no orders resting.
 - **1-to-1 instrument mapping:** every actor's instrument maps to one venue,
@@ -527,6 +542,136 @@ restart:
   [Proposed Channel](../reference/market-data-spec/onchain-engine.md#proposed-channel)).
 - **Simulation difference:** offline simulation still replays finalized blocks
   at finalized receive times.
+
+### Per-Feed Overrides And Custom Feeds
+
+`RuntimeConfig.feed_overrides` configures per-instrument live NATS routing,
+Engine feed policy, arriving-data staleness thresholds, and silence timeouts in
+`runtime.json` (see [Config Schema](../reference/config-schema.md#runtime-config)
+for the full field reference and JSON recipes).
+
+**`strategy.json` `feed_settings` vs `runtime.json` `feed_overrides`:**
+
+- **Put policy overrides in `strategy.json` `feed_settings`** (`seeding_mode`,
+  `trades_lead_the_book`, `caps_book_depth`, alongside `max_book_depth_bps`)
+  when you want identical Engine feed semantics across offline
+  `signal_sampling`, `strategy_simulation`, and live `monte_bot` runs.
+- **Put live-only overrides in `runtime.json` `feed_overrides`** for NATS
+  routing (`channel`, `subject`), live timing (`stale_age_seconds`,
+  `max_feed_silence_seconds`), or live-specific policy adjustments (for example,
+  switching one live deployment to an external custom channel such as `.bbo`).
+- **Field-by-field precedence:** in `--live`, `--shadow-live`, and `--live-sim`,
+  `runtime.json` `feed_overrides.<instrument>` overrides `strategy.json`
+  `feed_settings.<instrument>` field-by-field, which overrides `SourceExchange`
+  defaults. Setting `"seeding_mode": "default"` in `runtime.json` explicitly
+  reverts a strategy-level `seeding_mode` back to the venue default.
+
+**`feed_overrides` vs `--subject`:**
+
+- **Use `feed_overrides` in `runtime.json`** for persistent production or shadow
+  wiring: switching an instrument to an alternate channel (`"channel": "bbo"` or
+  `"proposed"`), pointing it at a user-owned external gateway
+  (`"subject": "custom.gateway.btcusdt.bbo"`), or overriding Engine and
+  staleness/silence policy (`seeding_mode`, `trades_lead_the_book`,
+  `caps_book_depth`, `stale_age_seconds`, `max_feed_silence_seconds`).
+  `feed_overrides.<instrument>.channel` supersedes `onchain_blocks` for that
+  instrument, and overrides apply uniformly across `--shadow-live`,
+  `--live-sim`, and `--live`.
+- **Use `--subject`** only for ad-hoc CLI subscription overrides (such as a
+  one-off shadow run or wildcard subscription). Passing `--subject` replaces all
+  derived subjects for the run without changing `seeding_mode`,
+  `trades_lead_the_book`, `caps_book_depth`, `stale_age_seconds`, or
+  `max_feed_silence_seconds`.
+
+**Multi-channel wildcard rule:**
+
+Every strategy feed must resolve to **exactly one** subject and **exactly one**
+live channel; startup refuses if any feed matches zero subjects, overlaps two
+patterns on one subject, or matches multiple channels. For multi-channel feeds
+— on-chain venues (`default` and `proposed`) and any instrument declaring a
+custom `feed_overrides.<instrument>.channel` or alternate
+`feed_overrides.<instrument>.subject` (for example an external `.bbo`
+publisher) — always name the channel token explicitly in `--subject` patterns:
+
+- **Accepted:** `md.binance.*.default`, `md.binance.*.bbo`,
+  `md.binance.btcusdt.bbo`, `md.kuru2.*.proposed`, and `md.*.*.default`.
+- **Rejected** (when a feed has multiple channels, such as on-chain
+  `default`/`proposed` or a `feed_overrides` custom channel like `bbo`):
+  `md.binance.btcusdt.*`, `md.binance.*.*`, `md.binance.>`, `md.kuru2.*.*`, and
+  `md.>`. Rejecting channel wildcards guarantees that independent channels
+  (such as `default` and a custom `.bbo` or `proposed` stream) — which run
+  under independent publisher sessions — can never mix into one feed.
+
+Single-channel venues without a custom channel override (for example OKX or
+Binance on `default` alone) still accept venue wildcards such as `md.okx.>`
+when no other `--subject` pattern overlaps.
+
+**Staleness recovery hysteresis and derived silence limits:**
+
+- **Recovery hysteresis:** when `stale_age_seconds` overrides the default `30` s
+  arriving-data staleness threshold, a stale feed recovers only once arriving
+  data is younger than `min(2 s, stale_age_seconds / 2)`. Limits of `4` s or
+  more keep the standard `2` s recovery threshold; tighter limits (such as
+  `1.0` s) recover under half the limit (`0.5` s) so the feed does not flap
+  between stale and fresh.
+- **Explicit and derived silence timeout:** set
+  `feed_overrides.<instrument>.max_feed_silence_seconds` (or the
+  backwards-compatible top-level `max_feed_silence_seconds` map — never both for
+  the same instrument) whenever you want to decouple arriving-data staleness
+  from quiet-market silence tolerance; explicit silence limits always take
+  precedence. When neither sets an instrument that overrides
+  `stale_age_seconds`, the silent-feed timeout derives from `stale_age_seconds`:
+  `stale_age_seconds` on off-chain feeds and `60 s + stale_age_seconds` on
+  on-chain feeds (matching the 1-minute on-chain book snapshot cadence).
+
+**Validation workflow before trading live:**
+
+1. **Offline schema and policy check (`--dry-run`):** validates `runtime.json`
+   and `strategy.json` (`deny_unknown_fields`, feed membership,
+   `channel`/`subject` mutual exclusion and token syntax, `stale_age_seconds`
+   and `max_feed_silence_seconds` bounds and duplicate checks) and merges
+   `feed_overrides` over `feed_settings` into `StrategyEngine` without
+   writing files or contacting NATS or venues:
+
+   ```sh
+   target/release/monte_bot \
+     --config /path/to/runtime.json \
+     --strategy /path/to/strategy.json \
+     --dry-run
+   ```
+
+2. **Subject resolution and runtime check (`--shadow-live --max-messages 0`):**
+   validates derived or `--subject` subscriptions (including the multi-channel
+   wildcard rule), constructs `ShadowRuntime` with staleness and silence limits,
+   and prints `subjects=...` so you can verify every feed's resolved NATS
+   subject before connecting to NATS:
+
+   ```sh
+   target/release/monte_bot \
+     --config /path/to/runtime.json \
+     --strategy /path/to/strategy.json \
+     --shadow-live \
+     --max-messages 0
+   ```
+
+3. **Live NATS shadow verification (`--shadow-live`):** connects to NATS on the
+   resolved subjects and verifies seeding, book updates, and staleness behavior
+   against live envelopes without sending real orders:
+
+   ```sh
+   target/release/monte_bot \
+     --config /path/to/runtime.json \
+     --strategy /path/to/strategy.json \
+     --prod-strategy-id 0 \
+     --shadow-live \
+     --nats-url nats://127.0.0.1:4222
+   ```
+
+Note: Monte's native Binance recorder already subscribes to `@bookTicker` (and
+Spot SBE `@bestBidAsk`) and arbitrates real-time BBO directly onto the
+`.default` channel with live/replay parity, so no `.bbo` channel override is
+needed for standard Binance deployments (see
+[Binance Market Data](../venues/market-data/binance.md)).
 
 ### Venues
 

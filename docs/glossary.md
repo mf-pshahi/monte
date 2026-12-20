@@ -164,6 +164,12 @@ commit messages. Use these terms; do not introduce synonyms.
   liquidity, one level per tick, each level carrying the **curve range** it
   covers; see [Uniswap v4 market data](venues/market-data/univ4.md) and
   [Slipstream market data](venues/market-data/slipstream.md).
+- **PENDLE**: Pendle V2 yield-tokenization AMM markets on supported EVM chains
+  (currently Monad `143`), projecting each pool's logit-curve state into coupled
+  Principal Token (`PT`) and Yield Token (`YT`) books quoted in the SY's
+  `accountingAsset`, as in `PENDLE.143.PT_SUSDE_28JAN2027_9BF15C` and
+  `PENDLE.143.YT_SUSDE_28JAN2027_9BF15C`; see
+  [Pendle market data](venues/market-data/pendle.md).
 - **Instrument**: one tradable book on one venue. Its **instrument ID** is
   `VENUE.SYMBOL`, for example `KURU2.MONUSDC`.
   - Replaces: market (as a synonym), pair, product.
@@ -457,8 +463,8 @@ telemetry, and accepting control commands, but not trading.
 ## Tools And UIs
 
 - **LiveViewer**: the live price-level order-book ladder and strategy telemetry
-  UI. It has two parts: the **viewer server** (`crates/live_viewer`, unit
-  `monte-live-viewer`) and the **viewer web app** (`apps/live-viewer`).
+  UI. The **viewer server** (`crates/live_viewer`, unit `monte-live-viewer`)
+  serves the **viewer web app** from `crates/live_viewer/src/ui/`.
   - Replaces: Market Data Viewer, market data viewer, `market_data_viewer`.
 - **Data Dashboard**: `data-dashboard`: segment availability and market stats.
   "The dashboard" means this.

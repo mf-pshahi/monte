@@ -120,11 +120,22 @@ impl BasedOrders {
         result: RestCallResult,
         now_ns: Timestamp,
     ) -> EventResult {
+        // Authentication failures affect the session even if the stream
+        // already confirmed this order's cancellation.
+        if let RestCallResult::ApiError { code, msg, .. } = &result
+            && is_fatal_auth_error(*code)
+        {
+            return Err(ExecutionError::new(format!(
+                "Based authentication/permission error on cancel ({code}): {msg}"
+            )));
+        }
         let cloid = {
             let Some(order) = self.orders.get(internal_order_id) else {
                 return Ok(Vec::new());
             };
-            if order.terminal {
+            // A stream report can confirm cancellation before the last trade.
+            // Preserve that outcome until the missing fills arrive.
+            if order.terminal || order.ending.is_some() {
                 return Ok(Vec::new());
             }
             order.client_order_id.clone()
@@ -161,11 +172,6 @@ impl BasedOrders {
                 Ok(Vec::new())
             }
             RestCallResult::ApiError { status, code, msg } => {
-                if is_fatal_auth_error(code) {
-                    return Err(ExecutionError::new(format!(
-                        "Based authentication/permission error on cancel ({code}): {msg}"
-                    )));
-                }
                 if is_ambiguous_reply(status, code) {
                     self.needs_recovery = Some(format!(
                         "Based cancel ambiguous reply for {internal_order_id} \
@@ -299,7 +305,7 @@ impl BasedOrders {
                 if self
                     .orders
                     .get(parent_id)
-                    .is_some_and(|parent| !parent.terminal)
+                    .is_some_and(|parent| !parent.terminal && parent.ending.is_none())
                 {
                     events.push(VenueEvent::local(OrderEvent::CancelRejected {
                         timestamp: now_ns,
@@ -346,6 +352,7 @@ impl BasedOrders {
                 for id in internal_order_ids {
                     if let Some(order) = self.orders.get_mut(id)
                         && !order.terminal
+                        && order.ending.is_none()
                         && order.cancel_early
                     {
                         order.cancel = CancelState::Deferred;
@@ -365,6 +372,7 @@ impl BasedOrders {
                     for id in internal_order_ids {
                         if let Some(order) = self.orders.get_mut(id)
                             && !order.terminal
+                            && order.ending.is_none()
                             && order.cancel_early
                         {
                             order.cancel = CancelState::Deferred;
@@ -386,6 +394,7 @@ impl BasedOrders {
                 for id in internal_order_ids {
                     if let Some(order) = self.orders.get_mut(id)
                         && !order.terminal
+                        && order.ending.is_none()
                     {
                         order.cancel = CancelState::None;
                         order.cancel_early = false;

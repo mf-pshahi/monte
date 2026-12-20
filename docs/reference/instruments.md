@@ -61,7 +61,8 @@ practice:
 | --- | --- | --- | --- |
 | **Spot** | Direct exchange of actual tokens or assets. To sell spot, your account must hold the base asset. | `VENUE.<BASE><QUOTE>` | `BINANCE.BTCUSDT`, `COINBASE.MONUSD`, `KURU2.MONUSDC` |
 | **Perpetual ("perp")** | A margin-backed derivative with no expiry date that tracks an asset's price. Lets you go long or short easily using collateral. | Symbol ends in **`P`** | `BINANCE.BTCUSDTP`, `HYPERLIQUID.BTCUSDCP`, `OKX.XAUUSDTP` |
-| **AMM pool** | An on-chain Automated Market Maker (no resting orders; liquidity sits on a price curve). `monte` turns the curve into price levels. | `VENUE.<chain_id>.<BASE><QUOTE>_<fee_or_tick>` | `UNIV4.143.MONUSDC_500`, `UNIV3.143.WETHUSDC_500`, `SLIPSTREAM.8453.ETHUSDC_100` |
+| **AMM pool** | An on-chain Automated Market Maker (no resting orders; liquidity sits on a price curve). `monte` turns the curve into price levels. | `VENUE.<chain_id>.<BASE><QUOTE>_<fee_or_tick>` (CLMM) · `PENDLE.<chain_id>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` | `UNIV4.143.MONUSDC_500`, `UNIV3.143.WETHUSDC_500`, `SLIPSTREAM.8453.ETHUSDC_100`, [`PENDLE.143.PT_SUSDE_28JAN2027_9BF15C`](../venues/market-data/pendle.md#instruments) |
+| **Yield-token limit book** | Off-chain limit orders on Pendle Principal Tokens (`PT`) and Yield Tokens (`YT`), quoted in the market's `accountingAsset` in `(0, 1)`. | `PENDLELOB.<chain_id>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` | [`PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C`](../venues/market-data/pendle-lob.md#instruments), `PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C` |
 | **US equities (via Databento)** | Stock market feeds. One stock recorded under multiple feeds/schemas is multiple instruments. | `DB.EQUSM.<TICKER>` (composite) or `<MIC>.<SCHEMA>.<TICKER>` | `DB.EQUSM.SPY`, `XNAS.DBMBP10.SPY`, `XNAS.DBMBO.SPY` |
 | **Prediction market** | Binary outcome shares priced between `$0.00` and `$1.00` (representing implied probability). | `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` · `HYPERLIQUID.OUTCOME.<ID>_<SIDE>` | `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172`, `HYPERLIQUID.OUTCOME.71338_YES`, `HYPERLIQUID.OUTCOME.67562_LONG`, `HYPERLIQUID.OUTCOME.70373_NOP` |
 | **Aggregated price feed** | Reference-only oracle prices (no order sizes; used as Signal inputs, cannot be traded directly). | `PYTH.<ASSET_CLASS>.<SYMBOL>` | `PYTH.METAL.XAUUSD`, `PYTH.FX.EURUSD` |
@@ -199,6 +200,24 @@ flowchart LR
 
 Full contract and legacy sidecar fallback:
 [Market Definitions](../architecture/market-definitions.md).
+
+### Validating asset symbols
+
+The shared ERC-20 `symbol()` decoder and the venue resolvers that use
+`symbol_part` check the original spelling before deriving an instrument ID.
+They accept 1–64 UTF-8 bytes of ASCII letters, digits and `₮`, with periods,
+hyphens, underscores and spaces allowed internally. This preserves spellings
+such as `USD₮0`, `PT-sUSDE-28JAN2027` and `BRK B`. A required symbol that fails
+validation stops market resolution. Existing archive headers are unchanged.
+
+Venues that require uppercase ASCII letters and digits keep that stricter
+rule. Tardis applies the same length limits as live recording. For example,
+OKX counts the full symbol including the perpetual suffix, while Coinbase
+checks the base and quote separately.
+
+A valid symbol does not authenticate a token. Check the chain ID and contract
+address when identifying an asset. Keep escaping labels for their output
+context, including when displaying historical data.
 
 ## Which instruments exist
 

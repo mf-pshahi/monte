@@ -354,7 +354,7 @@ PYTHONPATH=src python3 scripts/market_data/sync.py fetch-partition \
   --catalog-root /data/monte-catalog/fal \
   --remote hetzner:your-bucket-name \
   --colo fal \
-  --partition kuru/MONUSDC/default/2026-06-20 \
+  --partition KURU/MONUSDC/default/2026-06-20 \
   --execute
 ```
 

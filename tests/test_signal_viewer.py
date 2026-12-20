@@ -676,6 +676,42 @@ class SignalViewerTests(unittest.TestCase):
         self.assertIn('<span class="quantity-frac">22</span>', result["decimal"])
         self.assertIn('title="1276.216036"', result["decimal"])
 
+    def test_order_book_ladder_caps_continuous_amm_prices_to_eight_decimals(self) -> None:
+        result = _run_order_book_js(
+            """
+            function frameBooks(frame) { return frame.books || []; }
+            const book = {
+              instrument: "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+              bids: [
+                { price: 0.010494236030751503, quantity: 12724.55 },
+                { price: 0.010494236010751503, quantity: 10 },
+                { price: 0.01047341169209448, quantity: 16302.95 },
+              ],
+              asks: [
+                { price: 0.010926566273688043, quantity: 3589.04 },
+                { price: 0.011080896531677986, quantity: 16385.29 },
+              ],
+              best_bid: { price: 0.010494236030751503, quantity: 12724.55 },
+              best_ask: { price: 0.010926566273688043, quantity: 3589.04 },
+            };
+            bookDisplayMeta = inferBookDisplayMeta([{ books: [book] }]);
+            const meta = bookMeta(book);
+            this.__result = {
+              priceDecimals: meta.priceDecimals,
+              displayedQuantity: sideMap(book.bids).get(priceInt(book.bids[0].price)).quantity,
+              originalQuantity: book.bids[0].quantity,
+              renderedAsk: formatBookNumber(priceFromInt(priceInt(0.011080896531677986)), meta.priceDecimals),
+              renderedBid: formatBookNumber(priceFromInt(priceInt(0.010494236030751503)), meta.priceDecimals),
+            };
+            """
+        )
+
+        self.assertEqual(result["priceDecimals"], 8)
+        self.assertEqual(result["displayedQuantity"], 12734.55)
+        self.assertEqual(result["originalQuantity"], 12724.55)
+        self.assertEqual(result["renderedAsk"], "0.01108090")
+        self.assertEqual(result["renderedBid"], "0.01049424")
+
     def test_multi_level_book_updates_render_compact_table_and_collapse_past_ten(self) -> None:
         result = _run_viewer_js(
             """
@@ -716,6 +752,112 @@ class SignalViewerTests(unittest.TestCase):
         self.assertEqual(result["collapsed"].count('class="multi-level-row"'), 10)
         self.assertIn("Show fewer", result["expanded"])
         self.assertEqual(result["expanded"].count('class="multi-level-row"'), 12)
+
+    def test_leaving_compact_view_centers_the_dense_ladder_instead_of_restoring_its_offset(self) -> None:
+        result = _run_viewer_js(
+            """
+            const scroll = { scrollTop: 0 };
+            const panel = { dataset: { instrument: "COINBASE.MONUSD" }, querySelector: () => scroll };
+            const orderBooks = { innerHTML: "", querySelectorAll: () => [] };
+            document = {
+              getElementById: id => (id === "order-books" ? orderBooks : null),
+              querySelectorAll: selector => (selector === ".order-book-panel" ? [panel] : []),
+              querySelector: selector => (selector === ".order-book-panel .book-scroll" ? scroll : null),
+            };
+            trace = { viewer_instruments: ["COINBASE.MONUSD"], frames: [] };
+            const frame = {
+              index: 0,
+              kind: "end_of_packet",
+              book: {
+                instrument: "COINBASE.MONUSD",
+                bids: [{ price: 0.008192, quantity: 1932 }],
+                asks: [{ price: 0.008198, quantity: 1003 }],
+                best_bid: { price: 0.008192 },
+                best_ask: { price: 0.008198 },
+              },
+            };
+            // Compact ladders are on screen, then Compact view is unchecked.
+            hideEmptyLevels = true;
+            renderOrderBooks(frame);
+            hideEmptyLevels = false;
+            const fromCompact = [...currentBookScrollTops()];
+            // Stepping between dense frames still keeps the user's scroll position.
+            renderOrderBooks(frame);
+            scroll.scrollTop = 102;
+            const fromDense = [...currentBookScrollTops()];
+            this.__result = { fromCompact, fromDense };
+            """
+        )
+
+        self.assertEqual(result["fromCompact"], [])
+        self.assertEqual(result["fromDense"], [["COINBASE.MONUSD", 102]])
+
+    def test_aligned_reference_ladders_keep_their_own_scroll_position(self) -> None:
+        result = _run_viewer_js(
+            """
+            requestAnimationFrame = callback => callback();
+            const scrollStub = () => ({
+              scrollTop: 0, scrollHeight: 2000, clientHeight: 224, classList: { toggle() {} }, querySelectorAll: () => [],
+            });
+            const panelStub = (index, instrument, scroll) => ({
+              dataset: { bookIndex: String(index), instrument },
+              classList: { contains: () => false },
+              querySelector: selector => (selector === ".book" ? { innerHTML: "" } : selector === ".book-scroll" ? scroll : null),
+              querySelectorAll: () => [],
+            });
+            const groupStub = (kind, panels) => {
+              const scrolls = panels.map(panel => panel.querySelector(".book-scroll"));
+              const body = {
+                querySelectorAll: selector => (selector === ".order-book-panel" ? panels : selector === ".book-scroll" ? scrolls : []),
+                querySelector: selector => (selector === ".order-book-panel .book-scroll" ? scrolls[0] : null),
+              };
+              return { dataset: { bookGroup: kind }, querySelector: selector => (selector === ".book-group-body" ? body : null) };
+            };
+            const tradedScroll = scrollStub();
+            const referenceScrolls = [scrollStub(), scrollStub()];
+            const tradedPanels = [panelStub(0, "KURU2.MONUSDC", tradedScroll)];
+            const referencePanels = [
+              panelStub(1, "BINANCE.MONUSDTP", referenceScrolls[0]),
+              panelStub(2, "BYBIT.MONUSDTP", referenceScrolls[1]),
+            ];
+            const groups = [groupStub("traded", tradedPanels), groupStub("reference", referencePanels)];
+            const orderBooks = { innerHTML: "", querySelectorAll: () => groups };
+            document = {
+              getElementById: id => (id === "order-books" ? orderBooks : null),
+              querySelectorAll: selector => (selector === ".order-book-panel" ? [...tradedPanels, ...referencePanels] : []),
+              querySelector: selector => (selector === ".order-book-panel .book-scroll" ? tradedScroll : null),
+            };
+            trace = { traded_instruments: ["KURU2.MONUSDC"], frames: [] };
+            const level = (price, quantity) => ({ price, quantity });
+            const book = instrument => ({
+              instrument,
+              bids: [level(0.00818, 1000), level(0.00817, 2000)],
+              asks: [level(0.00819, 1500), level(0.0082, 2500)],
+              best_bid: level(0.00818, 1000),
+              best_ask: level(0.00819, 1500),
+            });
+            const frame = {
+              index: 1,
+              kind: "end_of_packet",
+              books: [book("KURU2.MONUSDC"), book("BINANCE.MONUSDTP"), book("BYBIT.MONUSDTP")],
+            };
+            hideEmptyLevels = false;
+            renderOrderBooks(frame);
+            // The user scrolls the traded ladder down and the references to the top, then steps.
+            tradedScroll.scrollTop = 302;
+            referenceScrolls.forEach(scroll => { scroll.scrollTop = 0; });
+            renderOrderBooks(frame);
+            this.__result = {
+              aligned: Boolean(alignedBookLayout(frame.books.slice(1), new Map())),
+              traded: tradedScroll.scrollTop,
+              references: referenceScrolls.map(scroll => scroll.scrollTop),
+            };
+            """
+        )
+
+        self.assertTrue(result["aligned"])
+        self.assertEqual(result["traded"], 302)
+        self.assertEqual(result["references"], [0, 0])
 
     def test_simulation_event_metadata_shows_order_details_without_actor_id(self) -> None:
         result = _run_viewer_js(

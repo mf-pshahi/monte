@@ -109,6 +109,10 @@ base inventory.
 - **Realized quote PnL** (`RealizedQuotePnL`) is cumulative net quote cash flow
   from fills (sells add quote, buys subtract quote, minus fees), offset by
   `PositionValue` so total PnL captures both cash flow and open inventory.
+- **Funding** (`FundingQuote`) is funding settled on perpetual positions, in
+  quote: received adds, paid subtracts. It is kept apart from fill cash flow
+  (`StrategyState::apply_funding`). Nothing reports funding to it yet, so it
+  stays zero.
 - **Positions are marked** to each instrument's PnL mark: `pnl_mark_signal` if
   set, else the first Actor valuation for that instrument.
 - **Starting positions** are valued at the first valid marks (launch marks),
@@ -117,7 +121,8 @@ base inventory.
 ```text
 InitialPositionValue = sum over instruments of StartingPosition * LaunchMark
 PositionValue        = sum over instruments of Position * Mark
-PnL                  = RealizedQuotePnL + PositionValue - InitialPositionValue
+PnL                  = RealizedQuotePnL + FundingQuote + PositionValue
+                       - InitialPositionValue
 
 HighWaterMark = max(HighWaterMark, CurrentPnL)
 Drawdown      = HighWaterMark - CurrentPnL

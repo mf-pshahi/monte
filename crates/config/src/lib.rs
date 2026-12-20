@@ -9,8 +9,10 @@ mod actor_config;
 mod atlas;
 mod based;
 mod component_config;
+mod feed_overrides;
 mod iteration_validation;
 mod price_collar;
+mod signal_runner;
 mod trading_hours;
 mod validation;
 mod venues;
@@ -30,6 +32,12 @@ pub use based::{
 pub use component_config::{
     FeedConfig, GlobalPositionProjectorConfig, LookaheadConfig, PnlMonitorParams, SamplerConfig,
     SignalConfig,
+};
+pub use feed_overrides::{FeedRuntimeOverride, FeedSeedingMode};
+pub use signal_runner::{
+    DEFAULT_SIGNAL_NATS_PREFIX, DEFAULT_STALE_FEED_AGE_SECONDS, MAX_STALE_FEED_AGE_SECONDS,
+    SignalOutputConfig, SignalRunnerConfig, SignalRunnerFeedOverride, SignalSinkConfig,
+    is_valid_subject_token,
 };
 pub use trading_hours::{TradingHours, TradingHoursError, TradingHoursStatus};
 pub use venues::*;
@@ -62,6 +70,8 @@ pub struct RuntimeConfig {
     /// the runtime marks it stale, for feeds that should not use the default.
     /// See docs/architecture/feed-validity.md.
     pub max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
+    /// Live only: per-instrument subject, seeding, book policy, and staleness overrides.
+    pub feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
     /// Whether the file listed its venues (`venues`) rather than naming one
     /// (`venue`); validation errors name a venue the way the file did.
     listed_venues: bool,
@@ -85,6 +95,8 @@ struct RawRuntimeConfig {
     onchain_blocks: OnchainBlocks,
     #[serde(default)]
     max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
+    #[serde(default)]
+    feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
 }
 
 impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
@@ -104,6 +116,7 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
             post_trade: raw.post_trade,
             onchain_blocks: raw.onchain_blocks,
             max_feed_silence_seconds: raw.max_feed_silence_seconds,
+            feed_overrides: raw.feed_overrides,
             listed_venues,
         })
     }
@@ -162,6 +175,12 @@ impl RuntimeConfig {
         validate_venues(&self.venues, self.listed_venues, &mut errors);
         validate_post_trade(self.post_trade.as_ref(), &mut errors);
         validate_max_feed_silence(
+            &self.max_feed_silence_seconds,
+            &self.strategy.feeds,
+            &mut errors,
+        );
+        feed_overrides::validate_feed_overrides(
+            &self.feed_overrides,
             &self.max_feed_silence_seconds,
             &self.strategy.feeds,
             &mut errors,
@@ -226,8 +245,10 @@ pub enum VenueConfig {
     Coinbase(CoinbaseVenueConfig),
     Based(BasedVenueConfig),
     Binance(BinanceVenueConfig),
+    Bitget(BitgetVenueConfig),
     Bybit(BybitVenueConfig),
     Qfex(QfexVenueConfig),
+    Kalshi(KalshiVenueConfig),
     Travix(TravixVenueConfig),
     Polymarket(PolymarketVenueConfig),
     Univ3(Univ3VenueConfig),
@@ -260,11 +281,13 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Extended" => serde_json::from_value(body).map(Self::Extended),
             "HelloTrade" => serde_json::from_value(body).map(Self::HelloTrade),
             "Hyperliquid" => serde_json::from_value(body).map(Self::Hyperliquid),
+            "Kalshi" => serde_json::from_value(body).map(Self::Kalshi),
             "Kraken" => serde_json::from_value(body).map(Self::Kraken),
             "Lighter" => serde_json::from_value(body).map(Self::Lighter),
             "Okx" => serde_json::from_value(body).map(Self::Okx),
             "Coinbase" => serde_json::from_value(body).map(Self::Coinbase),
             "Binance" => serde_json::from_value(body).map(Self::Binance),
+            "Bitget" => serde_json::from_value(body).map(Self::Bitget),
             "Bybit" => serde_json::from_value(body).map(Self::Bybit),
             "Qfex" => serde_json::from_value(body).map(Self::Qfex),
             "Travix" => serde_json::from_value(body).map(Self::Travix),
@@ -330,8 +353,10 @@ impl VenueConfig {
             Self::Coinbase(_) => "Coinbase",
             Self::Based(_) => "Based",
             Self::Binance(_) => "Binance",
+            Self::Bitget(_) => "Bitget",
             Self::Bybit(_) => "Bybit",
             Self::Qfex(_) => "Qfex",
+            Self::Kalshi(_) => "Kalshi",
             Self::Travix(_) => "Travix",
             Self::Polymarket(_) => "Polymarket",
             Self::Univ3(_) => "Univ3",
@@ -354,8 +379,10 @@ impl VenueConfig {
             Self::Coinbase(config) => config.instrument.as_ref(),
             Self::Based(config) => config.instrument.as_ref(),
             Self::Binance(config) => config.instrument.as_ref(),
+            Self::Bitget(config) => config.instrument.as_ref(),
             Self::Bybit(config) => config.instrument.as_ref(),
             Self::Qfex(config) => config.instrument.as_ref(),
+            Self::Kalshi(config) => config.instrument.as_ref(),
             Self::Travix(config) => config.instrument.as_ref(),
             Self::Polymarket(config) => config.instrument.as_ref(),
             Self::Univ3(config) => config.instrument.as_ref(),
@@ -381,10 +408,14 @@ impl VenueConfig {
             Self::Hyperliquid(venue) if venue.is_outcome() => venue.target_base_quantity,
             Self::Coinbase(venue) => venue.target_base_quantity,
             Self::Polymarket(venue) => venue.target_base_quantity,
+            Self::Kalshi(venue) => (!venue.is_perp())
+                .then_some(venue.target_base_quantity)
+                .flatten(),
             Self::Univ3(venue) => venue.target_base_quantity,
             Self::Univ4(venue) => venue.target_base_quantity,
             Self::AftermathPerps(_)
             | Self::Atlas(_)
+            | Self::Bitget(_)
             | Self::Bybit(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
@@ -404,12 +435,12 @@ impl VenueConfig {
     }
 
     /// Whether the venue signs with `private_key_env` (`STRATEGY_PRIVATE_KEY`):
-    /// an OKX, Based, Binance, Bybit, or QFEX venue (which sign with API keys
+    /// an OKX, Based, Binance, Bitget, Bybit, Kalshi, or QFEX venue (which sign with API keys
     /// and secrets) holds none.
     pub fn signs_with_key(&self) -> bool {
         !matches!(
             self,
-            Self::Okx(_) | Self::Based(_) | Self::Binance(_) | Self::Bybit(_) | Self::Qfex(_)
+            Self::Okx(_) | Self::Based(_) | Self::Binance(_) | Self::Bitget(_) | Self::Bybit(_) | Self::Kalshi(_) | Self::Qfex(_)
         )
     }
 
@@ -426,11 +457,13 @@ impl VenueConfig {
             | Self::Extended(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
+            | Self::Kalshi(_)
             | Self::Kraken(_)
             | Self::Lighter(_)
             | Self::Okx(_)
             | Self::Based(_)
             | Self::Binance(_)
+            | Self::Bitget(_)
             | Self::Bybit(_)
             | Self::Coinbase(_)
             | Self::Polymarket(_)
@@ -451,9 +484,13 @@ impl VenueConfig {
             Self::Hyperliquid(config) => config.private_key_env.as_deref(),
             Self::Kraken(config) => config.private_key_env.as_deref(),
             Self::Lighter(config) => config.private_key_env.as_deref(),
-            Self::Okx(_) | Self::Based(_) | Self::Binance(_) | Self::Bybit(_) | Self::Qfex(_) => {
-                None
-            }
+            Self::Okx(_)
+            | Self::Based(_)
+            | Self::Binance(_)
+            | Self::Bitget(_)
+            | Self::Bybit(_)
+            | Self::Qfex(_)
+            | Self::Kalshi(_) => None,
             Self::Coinbase(config) => config.private_key_env.as_deref(),
             Self::Travix(config) => config.private_key_env.as_deref(),
             Self::Polymarket(config) => config.private_key_env.as_deref(),
@@ -477,8 +514,10 @@ impl VenueConfig {
             Self::Coinbase(config) => config.tick_size,
             Self::Based(config) => config.tick_size,
             Self::Binance(config) => config.tick_size,
+            Self::Bitget(config) => config.tick_size,
             Self::Bybit(config) => config.tick_size,
             Self::Qfex(config) => config.tick_size,
+            Self::Kalshi(config) => config.tick_size,
             Self::Travix(config) => config.tick_size,
             Self::Polymarket(config) => config.tick_size,
             Self::Univ3(config) => config.tick_size,
@@ -587,6 +626,13 @@ impl VenueConfig {
         }
     }
 
+    pub fn as_kalshi(&self) -> Option<&KalshiVenueConfig> {
+        match self {
+            Self::Kalshi(config) => Some(config),
+            _ => None,
+        }
+    }
+
     pub fn as_travix(&self) -> Option<&TravixVenueConfig> {
         match self {
             Self::Travix(config) => Some(config),
@@ -673,9 +719,17 @@ where
     actor_config::from_value_at("pnl_monitor_params", Value::deserialize(deserializer)?)
 }
 
+/// Which historical archive layout an instrument's feed replays from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveSource {
+    Native,
+    External,
+}
+
 /// What a feed does with its market data, beyond subscribing to it. Keyed by
 /// instrument so the feeds themselves stay generated.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeedSettings {
     /// How far from the midpoint a level venue's feed keeps book levels, in
@@ -683,6 +737,52 @@ pub struct FeedSettings {
     /// level whatever this says.
     #[serde(default)]
     pub max_book_depth_bps: Option<f64>,
+    /// Override how the feed transitions from unseeded to valid.
+    #[serde(default)]
+    pub seeding_mode: Option<FeedSeedingMode>,
+    /// Override `SourceExchange::trades_lead_the_book` for this instrument.
+    #[serde(default)]
+    pub trades_lead_the_book: Option<bool>,
+    /// Override `SourceExchange::caps_book_depth` for this instrument.
+    #[serde(default)]
+    pub caps_book_depth: Option<bool>,
+    /// Historical archive source (`native` or `external`).
+    #[serde(default)]
+    pub archive_source: Option<ArchiveSource>,
+    /// External archive channel subdirectory (implies `external` when source is omitted).
+    #[serde(default)]
+    pub archive_channel: Option<String>,
+    /// Whether the strategy needs this feed's book. While a book it needs is
+    /// unseeded (as an empty snapshot leaves it) or crossed, no Actor runs,
+    /// and a newly crossed one cancels every order
+    /// (docs/architecture/feed-validity.md). `false` is for a book the
+    /// strategy can quote without: its own venue's, which is empty when it
+    /// is the only maker, or a reference its signals fall back from. That
+    /// book holds no Actor back and cancels nothing. An Actor quoting its
+    /// instrument runs while it has no levels, against an empty book, once
+    /// the feed has shown some book, even an empty snapshot; until then only
+    /// that Actor waits. A stale or gapped feed still holds the strategy
+    /// either way. Defaults to `true`.
+    #[serde(default = "requires_book_by_default")]
+    pub requires_book: bool,
+}
+
+impl Default for FeedSettings {
+    fn default() -> Self {
+        Self {
+            max_book_depth_bps: None,
+            seeding_mode: None,
+            trades_lead_the_book: None,
+            caps_book_depth: None,
+            archive_source: None,
+            archive_channel: None,
+            requires_book: requires_book_by_default(),
+        }
+    }
+}
+
+fn requires_book_by_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -727,6 +827,12 @@ impl<'de> Deserialize<'de> for PnlMarkSignalConfig {
 }
 
 impl StrategyConfig {
+    /// Whether the strategy needs `instrument`'s book: see
+    /// [`FeedSettings::requires_book`].
+    pub fn feed_requires_book(&self, instrument: &InstrumentId) -> bool {
+        (self.feed_settings.get(instrument)).is_none_or(|settings| settings.requires_book)
+    }
+
     /// Whether the file still names `starting_position` or
     /// `starting_positions`. Validation has already rejected any value but 0;
     /// the field only needs deleting.

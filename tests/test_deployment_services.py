@@ -638,6 +638,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("upbit_recorder", {"market": "KRW-BTC"}, {"market": ""}),
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
             ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),
+            ("kalshi_recorder", {"category": "event", "ticker": "KXBTC-26DEC31-T100000"}, {"category": "event", "ticker": ""}),
             ("lighter_recorder", {"market_index": 91}, {"market_index": "91"}),
             ("databento_recorder", {"raw_symbol": "SPY"}, {"symbol": "SPY"}),
             ("hellotrade_recorder", {"native_id": "BTC"}, {"native_id": "BTC "}),
@@ -646,6 +647,8 @@ class DeploymentServicesTests(unittest.TestCase):
             entry = {"name": "unit", "binary": binary}
             if binary == "databento_recorder":
                 entry["extra_env"] = {"DATABENTO_DATASET": "EQUS.MINI"}
+            elif binary == "kalshi_recorder":
+                entry["extra_env"] = {"KALSHI_CATEGORY": "event"}
             config = DeploymentConfig.from_dict(
                 {"repo_path": "/srv/monte", "colo": "fal", "recorders": [{**entry, "instruments": [valid]}]}
             )
@@ -958,6 +961,243 @@ class DeploymentServicesTests(unittest.TestCase):
                     }
                 )
 
+    def test_pendle_recorder_instruments_validation(self) -> None:
+        susde = {
+            "chain_id": 143,
+            "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b",
+        }
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-monad",
+                        "binary": "pendle_recorder",
+                        "instruments": [
+                            {
+                                **susde,
+                                "kind": "both",
+                                "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+                                "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        self.assertEqual(len(config.recorders), 1)
+        # Separate pt and yt entries for the same market are allowed, but overlap is refused.
+        DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-split",
+                        "binary": "pendle_recorder",
+                        "instruments": [
+                            {**susde, "kind": "pt", "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                            {**susde, "kind": "yt", "expected_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C"},
+                        ],
+                    }
+                ],
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "listed twice"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "pendle-dup",
+                            "binary": "pendle_recorder",
+                            "instruments": [susde, {**susde, "kind": "pt"}],
+                        }
+                    ],
+                }
+            )
+        for invalid_entry, expected_msg in (
+            *(
+                (
+                    {**susde, "expected_pt_instrument": f"PENDLE.143.PT_{symbol}"},
+                    r"expected_pt_instrument must match PENDLE\.143\.PT_",
+                )
+                for symbol in (
+                    "",
+                    "_28JAN2027_9BF15C",
+                    "SUSDE_28JAN27_9BF15C",
+                    "SUSDE_28XYZ2027_9BF15C",
+                    "SUSDE_２８JAN2027_9BF15C",
+                    "SUSDE_28JAN2027_ABCDEF",
+                )
+            ),
+            ({**susde, "chain_id": 1}, "chain_id must be one of 143"),
+            ({**susde, "kind": "lp"}, "kind must be one of"),
+            (
+                {**susde, "kind": "both", "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                "expected_pt_instrument",
+            ),
+            (
+                {**susde, "kind": "yt", "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_instrument must match PENDLE\.143\.YT_",
+            ),
+            (
+                {**susde, "kind": "pt", "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C"},
+                r"kind='pt' cannot set expected_yt_instrument",
+            ),
+            (
+                {**susde, "kind": "yt", "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"kind='yt' cannot set expected_pt_instrument",
+            ),
+            (
+                {
+                    **susde,
+                    "kind": "pt",
+                    "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+                    "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+                },
+                r"specify only one of expected_instrument or expected_pt_instrument",
+            ),
+            (
+                {
+                    **susde,
+                    "kind": "yt",
+                    "expected_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+                    "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+                },
+                r"specify only one of expected_instrument or expected_yt_instrument",
+            ),
+            ({**susde, "market_address": "0x0000000000000000000000000000000000000000"}, "zero address"),
+        ):
+            with self.assertRaisesRegex(ValueError, expected_msg):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte",
+                        "colo": "fal",
+                        "recorders": [
+                            {
+                                "name": "pendle-monad",
+                                "binary": "pendle_recorder",
+                                "instruments": [invalid_entry],
+                            }
+                        ],
+                    }
+                )
+
+    def test_pendle_lob_split_sides_share_precision(self) -> None:
+        from monte.deployment.recorded_instruments import parse_instruments
+
+        pt = {"chain_id": 143, "market_address": "0x" + "ab" * 20, "kind": "pt"}
+        yt = {**pt, "market_address": "0x" + "AB" * 20, "kind": "yt", "precision_decimal": 3}
+        self.assertEqual(len(parse_instruments("lob", "pendle_lob_recorder", [pt, yt])), 2)
+        with self.assertRaisesRegex(ValueError, "precision_decimal"):
+            parse_instruments("lob", "pendle_lob_recorder", [pt, {**yt, "precision_decimal": 1}])
+
+    def test_pendle_lob_recorder_validates_multichain_precision_and_expected(self) -> None:
+        susde = {
+            "chain_id": 143,
+            "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b",
+        }
+        arb = {
+            "chain_id": 42161,
+            "market_address": "0xf86119a39f8654f38acbbd5488bd83f3f51983c8",
+            "precision_decimal": 2,
+            "kind": "pt",
+            "expected_instrument": "PENDLELOB.42161.PT_SUSDAI_25JUN2026_F86119",
+        }
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-lob",
+                        "binary": "pendle_lob_recorder",
+                        "instruments": [
+                            {
+                                **susde,
+                                "kind": "both",
+                                "precision_decimal": 3,
+                                "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+                                "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
+                            },
+                            arb,
+                        ],
+                    },
+                ],
+            }
+        )
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(validate_deployment(config, repo_root=root), [])
+        duplicate = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {"name": "lob-monad", "binary": "pendle_lob_recorder", "instruments": [susde]},
+                    {"name": "lob-arb", "binary": "pendle_lob_recorder", "instruments": [arb]},
+                ],
+            }
+        )
+        errors = validate_deployment(duplicate, repo_root=root)
+        self.assertTrue(any("both record PENDLELOB" in error for error in errors), errors)
+        with self.assertRaisesRegex(ValueError, "listed twice"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "pendle-lob-dup",
+                            "binary": "pendle_lob_recorder",
+                            "instruments": [susde, {**susde, "kind": "yt"}],
+                        }
+                    ],
+                }
+            )
+        for invalid_entry, expected_msg in (
+            ({**susde, "chain_id": 10143}, r"chain_id must be one of 1, 143, 999, 8453, 42161"),
+            ({**susde, "precision_decimal": 4}, r"precision_decimal must be an integer between -3 and 3"),
+            ({**susde, "precision_decimal": -4}, r"precision_decimal must be an integer between -3 and 3"),
+            ({**susde, "precision_decimal": True}, r"precision_decimal must be an integer between -3 and 3"),
+            (
+                {**susde, "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28XYZ2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_２８JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_ABCDEF"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "kind": "pt", "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C"},
+                r"kind='pt' cannot set expected_yt_instrument",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, expected_msg):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte",
+                        "colo": "fal",
+                        "recorders": [
+                            {
+                                "name": "pendle-lob",
+                                "binary": "pendle_lob_recorder",
+                                "instruments": [invalid_entry],
+                            }
+                        ],
+                    }
+                )
+
     def test_config_rejects_recorded_instruments_in_extra_env(self) -> None:
         with self.assertRaisesRegex(ValueError, "set the recorded instruments with instruments"):
             DeploymentConfig.from_dict(
@@ -1071,6 +1311,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("bitget_recorder", [{"category": "perp", "symbol": "BTCUSDT"}]),
             ("bybit_recorder", [{"category": "linear", "symbol": "BTCUSDT"}]),
             ("gate_recorder", [{"category": "perp", "symbol": "BTC_USDT"}]),
+            ("kalshi_recorder", [{"category": "perp", "ticker": "KXBTCPERP"}]),
             ("kucoin_recorder", [{"category": "perp", "symbol": "XBTUSDTM"}]),
             ("okx_recorder", [{"inst_id": "BTC-USDT-SWAP"}]),
         ):
@@ -1079,6 +1320,7 @@ class DeploymentServicesTests(unittest.TestCase):
                 "bitget_recorder": "BITGET_CATEGORY",
                 "bybit_recorder": "BYBIT_CATEGORY",
                 "gate_recorder": "GATE_CATEGORY",
+                "kalshi_recorder": "KALSHI_CATEGORY",
                 "kucoin_recorder": "KUCOIN_CATEGORY",
                 "okx_recorder": "OKX_CATEGORY",
             }[binary]
@@ -1111,6 +1353,8 @@ class DeploymentServicesTests(unittest.TestCase):
              {"category": "linear", "symbol": "BTCUSDT"}),
             ("gate-spot", "gate_recorder", "GATE_CATEGORY", "spot",
              {"category": "perp", "symbol": "BTC_USDT"}),
+            ("kalshi-event", "kalshi_recorder", "KALSHI_CATEGORY", "event",
+             {"category": "perp", "ticker": "KXBTCPERP"}),
             ("kucoin-spot", "kucoin_recorder", "KUCOIN_CATEGORY", "spot",
              {"category": "perp", "symbol": "XBTUSDTM"}),
             ("okx-perp", "okx_recorder", "OKX_CATEGORY", "perp", {"inst_id": "BTC-USDT"}),
@@ -1133,6 +1377,7 @@ class DeploymentServicesTests(unittest.TestCase):
                 "bitget-spot: a spot unit cannot record {'category': 'perp', 'symbol': 'BTCUSDT'}",
                 "bybit-spot: a spot unit cannot record {'category': 'linear', 'symbol': 'BTCUSDT'}",
                 "gate-spot: a spot unit cannot record {'category': 'perp', 'symbol': 'BTC_USDT'}",
+                "kalshi-event: a event unit cannot record {'category': 'perp', 'ticker': 'KXBTCPERP'}",
                 "kucoin-spot: a spot unit cannot record {'category': 'perp', 'symbol': 'XBTUSDTM'}",
                 "okx-perp: a perp unit cannot record {'inst_id': 'BTC-USDT'}",
             ],

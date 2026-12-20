@@ -153,7 +153,8 @@ PYTHONPATH=src python3 scripts/market_data/hourly_market_stats.py \
   --date 2026-11-10 \
   --instrument KURU2.MONUSDC \
   --instrument BINANCE.MONUSDTP \
-  --market-data-root /data/market_data \
+  --colo fal \
+  --market-data-root /data/market_data/fal \
   --format csv \
   --output /tmp/hourly-market-stats-2026-11-10.csv
 ```
@@ -165,8 +166,9 @@ UTC date under `--catalog-root`. To prefetch from object storage first:
 PYTHONPATH=src python3 scripts/market_data/hourly_market_stats.py \
   --date 2026-11-10 \
   --remote hetzner:your-bucket-name \
-  --market-data-root /data/market_data \
-  --catalog-root /data/monte-catalog \
+  --colo fal \
+  --market-data-root /data/market_data/fal \
+  --catalog-root /data/monte-catalog/fal \
   --fetch \
   --refresh-manifest \
   --format csv \
@@ -182,10 +184,11 @@ disk:
 PYTHONPATH=src python3 scripts/market_data/hourly_market_stats.py \
   --date 2026-11-10 \
   --instrument KURU2.MONUSDC \
+  --colo fal \
   --remote-host hetzner \
   --remote-repo-path /srv/monte \
-  --remote-market-data-root /data/market_data \
-  --remote-catalog-root /data/monte-catalog \
+  --remote-market-data-root /data/market_data/fal \
+  --remote-catalog-root /data/monte-catalog/fal \
   --remote-signal-sampling-binary target/release/signal_sampling \
   --format csv \
   --output /tmp/hourly-market-stats-2026-11-10.csv

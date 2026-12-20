@@ -26,10 +26,13 @@ recorder.
 | [Extended](extended.md) | Off-chain (Arc) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/extended.md) |
 | [Gate](gate.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [Hyperliquid](hyperliquid.md) | Hyperliquid | Tokyo (AWS `ap-northeast-1`, validators) | Levels (`l2` + `bbo`) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/hyperliquid.md) |
+| [Kalshi](kalshi.md) | Off-chain | US East | Levels (diffs + 1m snapshots) | Unmeasured | Live-only | Signals only | [Yes](../order-entry/kalshi.md) |
 | [Kraken](kraken.md) | CEX | London (Equinix) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/kraken.md) |
 | [KuCoin](kucoin.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Signals only | No |
 | [Lighter](lighter.md) | Lighter | Tokyo | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/lighter.md) |
 | [OKX](okx.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/okx.md) |
+| [Pendle V2 AMM (PENDLE)](pendle.md) | Monad | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
+| [Pendle LOB](pendle-lob.md) | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | N/A | Levels (images) | No trades | Live-only | Signals only | No |
 | [Polymarket](polymarket.md) | Polygon | London (AWS `eu-west-2`) | Levels (diffs) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/polymarket.md) |
 | [QFEX](qfex.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (500 ms snapshots) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/qfex.md) |
 | [Travix](travix.md) | Off-chain (Monad) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Signals only | [Yes](../order-entry/travix.md) |
@@ -44,8 +47,9 @@ recorder.
 | [IEX](iex.md) (via Databento) | Off-chain | Weehawken, NJ (NJ2) | Top of book | No local cleaning | Yes (Databento) | Signals only | No |
 | [Databento blended markets](databento.md) (`EQUS.MINI`) | Off-chain | N/A (blended) | Top of book | No local cleaning | Yes (Databento) | Signals only | No |
 | [Pyth Pro](pyth.md) *(price feed)* | Off-chain | N/A | Top of book (aggregate, no sizes) | No trades | Yes (Pyth Pro) | Signals only | No |
-| [Tardis.dev](tardis.md) *(historical backfill, colo `trds`)* | Off-chain | N/A | Levels (diffs + BBO) | Inherits venue | Yes (Tardis CSV) | Inherits venue | No |
 | [Kuru](kuru.md) *(retired; archived data only)* | Monad | N/A | Order by order | Atomic | Archived only | Yes (OrderByOrder) | No |
+
+[Tardis.dev](tardis.md) provides historical backfills for 13 crypto venues. Replay can use its archive to fill gaps in primary recordings for 11 of them.
 
 *Matching engine locations reflect public venue documentation, AWS IP ranges, or latency probes and can change when venues migrate infrastructure. `N/A` marks on-chain venues, multi-venue composites, and price-feed aggregators.*
 

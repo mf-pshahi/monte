@@ -128,6 +128,19 @@ pub fn binance_order_rules(
     )
 }
 
+/// Bitget: whole steps of `qty_step`, at least `min_size`, and worth at least
+/// `min_notional`, matching what `recorded_size_rules` gives simulation.
+pub fn bitget_order_rules(
+    definition: &monte_venues::bitget::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    step_order_rules(
+        "qty_step",
+        &definition.qty_step,
+        &definition.min_size,
+        &definition.min_notional,
+    )
+}
+
 /// Bybit: whole steps of `qty_step`, at least `min_order_qty`, and worth at
 /// least `min_notional`, matching what `recorded_size_rules` gives simulation.
 pub fn bybit_order_rules(
@@ -152,6 +165,40 @@ pub fn qfex_order_rules(
         &definition.min_quantity,
         &None,
     )
+}
+
+/// Kalshi: whole steps of `(0.01 or 1) * contract_size` and at least
+/// `min_order_size * contract_size` in base units, matching what
+/// `recorded_size_rules` gives simulation.
+pub fn kalshi_order_rules(
+    definition: &monte_venues::kalshi::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    let contract_size = definition.contract_size_f64()?;
+    let wire_step = if definition.fractional_trading_enabled {
+        0.01
+    } else {
+        1.0
+    };
+    let step = wire_step * contract_size;
+    if !step.is_finite() || step <= 0.0 {
+        return Err(format!(
+            "Kalshi base size step {step} must be positive and finite"
+        ));
+    }
+    let size_units = units_per_step(step).unwrap_or(1.0 / step);
+    let wire_min: f64 = definition
+        .min_order_size
+        .parse()
+        .map_err(|_| format!("invalid Kalshi min_order_size {:?}", definition.min_order_size))?;
+    let min_qty = wire_min * contract_size;
+    if !min_qty.is_finite() || min_qty <= 0.0 {
+        return Err(format!("Kalshi base min_order_size {min_qty} must be > 0"));
+    }
+    Ok(OrderSizeRules {
+        size_units: Some(size_units),
+        min_notional: 0.0,
+        min_quantity: min_qty,
+    })
 }
 
 /// Travix: whole steps of `quantity_step`, at least `min_quantity`, and worth
@@ -256,6 +303,24 @@ pub fn extended_order_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live Bitget sizing agrees with what simulation reads from a recording,
+    /// whose segment header holds this definition.
+    #[test]
+    fn bitget_rules_match_the_recorded_size_rules() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/market_data");
+        let recorded = monte_market_data::replay::recorded_size_rules(&root, "BITGET.BTCUSDTP");
+        let recorded = recorded.unwrap().expect("the fixture is recorded");
+        let definition = r#"{"schema_version": 1, "instrument": "BITGET.BTCUSDTP",
+            "category": "perp", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT",
+            "tick_size": "0.1", "qty_step": "0.0001", "min_size": "0.0001", "min_notional": "5"}"#;
+        let live = bitget_order_rules(&serde_json::from_str(definition).unwrap()).unwrap();
+        assert_eq!(live.size_units, Some(10_000.0));
+        assert_eq!(live.size_units, recorded.size_units);
+        assert_eq!(Some(live.min_quantity), recorded.min_quantity);
+        assert_eq!(Some(live.min_notional), recorded.min_notional);
+    }
 
     /// The KURU2 cbBTC market: 1e8 size units and a minimum of 10,000,000
     /// quote atoms at six decimals, so 10 USDC.

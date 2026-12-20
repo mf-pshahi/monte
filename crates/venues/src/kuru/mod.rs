@@ -718,6 +718,7 @@ struct PendingKuruTransactionRequest {
     /// A KURU2 call as a trading-wallet intent and its `clientOrderId`, for
     /// sending through Kuru Relay instead of as `request`'s calldata.
     kuru2_intent: Option<(v2::WalletIntent, [u8; 32])>,
+    relay_fees: KuruRelayFees,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -840,7 +841,19 @@ enum KuruAsyncSendCommand {
     Shutdown,
 }
 
+/// Optional sponsor fees in wei, outside the signed KURU2 wallet intent.
+/// None leaves the corresponding route at Relay's default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KuruRelayFees {
+    pub prio_fee_wei: Option<std::num::NonZeroU128>,
+    pub fastlane_bid_wei: Option<std::num::NonZeroU128>,
+}
+
+type RelayFeeProvider =
+    Box<dyn Fn(&[KuruCancelOrderRequest], &[KuruLimitOrderRequest]) -> KuruRelayFees + Send + Sync>;
+
 pub struct KuruAsyncExecutionClient {
+    relay_fee_provider: Option<RelayFeeProvider>,
     params: KuruOrderBookParams,
     /// Events answered without a send, such as a KURU2 cancel of an order
     /// that has already left the book.
@@ -907,6 +920,7 @@ impl KuruAsyncExecutionClient {
             .expect("failed to spawn Kuru receipt poll worker");
 
         Self {
+            relay_fee_provider: None,
             params,
             local_events: VecDeque::new(),
             local_action_timings: VecDeque::new(),
@@ -919,6 +933,22 @@ impl KuruAsyncExecutionClient {
             _send_handle: send_handle,
             _receipt_handle: receipt_handle,
         }
+    }
+
+    /// Sample fees once before queuing a cancel-only or fully post-only Relay
+    /// submission. The callback sees the original batch (including any locally
+    /// rejected legs), runs on the strategy thread and should not block.
+    pub fn with_relay_fee_provider(
+        mut self,
+        provider: impl Fn(&[KuruCancelOrderRequest], &[KuruLimitOrderRequest]) -> KuruRelayFees
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        if self.kuru2_sweep.is_some() {
+            self.relay_fee_provider = Some(Box::new(provider));
+        }
+        self
     }
 
     pub fn params(&self) -> &KuruOrderBookParams {
@@ -996,7 +1026,14 @@ impl KuruAsyncExecutionClient {
             self.answer_locally(event);
         }
         match request {
-            Some(request) => self.enqueue(request),
+            Some(mut request) => {
+                if let Some(provider) = &self.relay_fee_provider
+                    && submits.iter().all(|order| order.post_only)
+                {
+                    request.relay_fees = provider(cancels, submits);
+                }
+                self.enqueue(request)
+            }
             None => Ok(()),
         }
     }

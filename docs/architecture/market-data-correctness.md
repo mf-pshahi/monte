@@ -124,6 +124,10 @@ A live consumer must see exactly the updates replay does.
 - `every_update_round_trips_through_the_live_envelope` requires each update,
   header and all, to come back exactly as it went in. A new update shape is
   not done until it has a case there with every optional field set.
+- `recorded_packets_round_trip_through_the_live_envelope` checks every update
+  in recorded Coinbase and Kuru packets using the full `MarketDataUpdate`
+  wire format. Keep `serde_json`'s `float_roundtrip` enabled so decoding
+  a serialized quantity recovers the original `f64`.
 - Raw on-chain amounts wider than `u64` serialize as decimal strings
   (`decimal_string`), since a JSON number would round them.
 - A consumer that cannot parse an envelope drops it, leaving a sequence gap

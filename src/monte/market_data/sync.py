@@ -729,6 +729,7 @@ def build_fetch_partition_plan(
     store: ObjectStore,
     partition: str,
     refresh_manifest: bool = False,
+    defer_segments_until_download: bool = False,
 ) -> FetchPlan:
     market_data_root = Path(market_data_root)
     catalog_root = Path(catalog_root)
@@ -736,7 +737,8 @@ def build_fetch_partition_plan(
     manifest_path = resolve_contained_path(catalog_root, f"{partition}/manifest.json")
     actions: list[SyncAction] = []
 
-    if refresh_manifest or not manifest_path.exists():
+    missing = not manifest_path.exists()
+    if refresh_manifest or missing:
         actions.append(
             SyncAction(
                 kind="download_manifest",
@@ -745,8 +747,9 @@ def build_fetch_partition_plan(
                 partition=partition,
             )
         )
-        if not manifest_path.exists():
-            return FetchPlan(actions=tuple(actions), needs_remote_manifest=True)
+        # Only previews need segment estimates from a manifest being replaced.
+        if missing or defer_segments_until_download:
+            return FetchPlan(actions=tuple(actions), needs_remote_manifest=missing)
 
     manifest = _read_json(manifest_path)
     sidecar_dirs: list[str] = []
@@ -950,10 +953,22 @@ def main(argv: list[str] | None = None) -> int:
             store=store,
             partition=args.partition,
             refresh_manifest=args.refresh_manifest,
+            defer_segments_until_download=args.execute,
         )
         if args.execute:
+            completed = 0
+            if plan.needs_remote_manifest or args.refresh_manifest:
+                execute_fetch_plan(plan, rclone_bin=args.rclone_bin)
+                completed += len(plan.actions)
+                plan = build_fetch_partition_plan(
+                    market_data_root=args.market_data_root,
+                    catalog_root=args.catalog_root,
+                    store=store,
+                    partition=args.partition,
+                )
             execute_fetch_plan(plan, rclone_bin=args.rclone_bin)
-            print(json.dumps({"completed_actions": len(plan.actions)}, indent=2))
+            completed += len(plan.actions)
+            print(json.dumps({"completed_actions": completed}, indent=2))
         else:
             print(json.dumps(plan.to_dict(), indent=2))
         return 0

@@ -48,7 +48,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 - Python signal sampling and simulation tests run `cargo build` and the Rust
   binaries themselves, so a Rust-only change can break them.
 - CI (`.github/workflows/tests.yml`) runs both suites on every PR and on
-  pushes to `main`, on Python 3.12, with `cargo test --workspace --locked`.
+  pushes to `main`, as parallel jobs: Rust with
+  `cargo nextest run --workspace --locked`, Python on 3.12 with
+  `pytest -n auto`.
   It downloads no data: every input is checked in.
 - Rust tests that call live venue APIs or a chain are `#[ignore]`d. Run one
   with `cargo test -p <crate> -- --ignored <test path>`.
@@ -60,6 +62,7 @@ Narrower runs while iterating:
 | Rust Signal or crate logic | `cargo test -p monte-signals` (or `-p <crate>`) |
 | Signal or venue parser behavior | `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*signal_sampling*.py'` |
 | Actor, Strategy, or Simulator logic | `PYTHONPATH=src python3 -m unittest tests.test_strategy_simulation` |
+| Live bot fault handling, startup, or shutdown | Run a focused [deterministic simulation test](../architecture/deterministic-simulation-testing.md#test-a-change-locally) for the affected path. |
 | Docs only (`*.md`) | `python3 scripts/docs/check_links.py` and `npm --prefix apps/docs run build` |
 | **Before opening any code PR** | `cargo test --workspace` **and** `PYTHONPATH=src python3 -m unittest discover -s tests` |
 
@@ -175,7 +178,7 @@ the minute before the window and the events through 60 seconds after it, as
 `SEGMENT_SECONDS=900` segments. Run it with `plan` first, then `run`; the full
 example is in [Data Backfill](../operations/data-backfill/fixtures.md). Test
 data for `KURU2` (the active Kuru protocol) and other on-chain venues
-(`CRYSTAL`, `UNIV3`, `UNIV4`, `SLIPSTREAM`) is recorded directly by their
+(`CRYSTAL`, `PENDLE`, `UNIV3`, `UNIV4`, `SLIPSTREAM`) is recorded directly by their
 recorders under `tests/fixtures/market_data/<venue>/`. Keep windows short:
 every segment is checked in.
 

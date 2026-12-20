@@ -30,6 +30,9 @@ use std::collections::BTreeMap;
 ///   trades lag in bursts with earlier match times, so monotonic clamping
 ///   pushes late trades forward to the book message before them, matching as
 ///   on receive time.
+/// - **Kalshi:** carries `ts_ms` on orderbook deltas and trades (and
+///   `sending_ts_ms` on snapshots), deferred until multi-hour live recordings
+///   characterize clock stability across `orderbook_delta` and `trade`.
 /// - **Kraken:** its recordings' delay runs negative and drifts by tens of
 ///   milliseconds within an hour, so its venue time disagrees with our clock.
 /// - **KuCoin:** ~9.9% of futures trades arrive after an OBU book message
@@ -38,6 +41,8 @@ use std::collections::BTreeMap;
 ///   on receive time (and KuCoin is not yet a simulation venue).
 /// - **Lighter:** some trades' venue time is seconds before they arrive, not
 ///   when they matched.
+/// - **Pendle LOB (`PENDLELOB`):** Socket.IO `"order-book"` snapshots carry no
+///   venue timestamp, so receive time is the only clock.
 /// - **Polymarket:** book updates (`price_change` and post-trade `book`) lead
 ///   `last_trade_price` whose `timestamp` reflects its later publish time (~24 ms
 ///   after match), so receive time is the common clock.
@@ -67,8 +72,8 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
             .as_str()
             .split_once('.')
             .is_some_and(|(_, symbol)| is_perp_symbol(symbol)),
-        // ATLAS / Based stamp frames with their own time, not yet checked
-        // against recorded fills.
+        // ATLAS / Based / Kalshi stamp frames with their own time, not yet
+        // checked against live multi-hour recordings.
         SourceExchange::AftermathPerps
         | SourceExchange::Atlas
         | SourceExchange::Based
@@ -76,6 +81,7 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Coinbase
         | SourceExchange::Extended
         | SourceExchange::Gate
+        | SourceExchange::Kalshi
         | SourceExchange::Kraken
         | SourceExchange::Kucoin
         | SourceExchange::Lighter
@@ -87,6 +93,8 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Univ3
         | SourceExchange::Univ4
         | SourceExchange::Slipstream
+        | SourceExchange::Pendle
+        | SourceExchange::PendleLob
         | SourceExchange::HelloTrade
         | SourceExchange::Travix
         | SourceExchange::Upbit
@@ -104,7 +112,9 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
 ///   steps back, or a trade stamped before the book message that showed it,
 ///   never reorders the instrument's stream. The level queue model was
 ///   measured on that order.
-/// - **An update with no venue time takes the one before it,** as a
+/// - An untimed empty book clears liquidity at receipt, when the recorder
+///   detected the loss. Backdating it would erase earlier liquidity.
+/// - **Other updates with no venue time take the one before them,** as a
 ///   recorder's minute image shows the book as of the update before it.
 ///   Updates before an instrument's first venue time take that first one,
 ///   or their receive time if it is earlier. An instrument with no venue
@@ -135,6 +145,14 @@ pub fn venue_time_packets(
         for (order, update) in updates {
             let venue_ns = match (update.header.venue_timestamp_ns, floor, first_venue_ns) {
                 (Some(venue_ns), _, _) => venue_ns,
+                (None, _, _)
+                    if update
+                        .as_book_snapshot()
+                        .is_some_and(|book| book.bids.is_empty() && book.asks.is_empty())
+                        && !update.is_recorder_book_snapshot() =>
+                {
+                    update.timestamp()
+                }
                 (None, _, None) => update.timestamp(),
                 (None, Some(floor), Some(_)) => floor,
                 (None, None, Some(first)) => first.min(update.timestamp()),
@@ -197,6 +215,8 @@ mod tests {
             "CRYSTAL.MONUSDC",
             "UNIV4.ETHUSDC",
             "SLIPSTREAM.99901.HYPEUSDC_100",
+            "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
         ] {
             assert!(!supported(instrument), "{instrument}");
         }
@@ -219,7 +239,7 @@ mod tests {
     }
 
     fn image(instrument: &str, received_ns: Timestamp) -> MarketDataUpdate {
-        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        MarketDataUpdate::recorder_book_snapshot(BookSnapshot::new(
             received_ns,
             InstrumentId::from(instrument),
             Vec::<FeedBookLevel>::new(),
@@ -279,6 +299,34 @@ mod tests {
                 (A.to_string(), 80, Some(120)),
             ]
         );
+    }
+
+    #[test]
+    fn disconnect_clears_the_book_at_receipt_and_keeps_recovery_in_order() {
+        let instrument = "HYPERLIQUID.BTCUSDCP";
+        // Archive replay also emits ordinary snapshots for periodic images.
+        let minute = MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            140,
+            InstrumentId::from(instrument),
+            vec![FeedBookLevel::aggregate(99.0, 1.0)],
+            vec![FeedBookLevel::aggregate(101.0, 1.0)],
+        ));
+        let loss = MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            200,
+            InstrumentId::from(instrument),
+            Vec::<FeedBookLevel>::new(),
+            Vec::<FeedBookLevel>::new(),
+        ));
+        let packets = [
+            MarketDataPacket::single(trade(instrument, 100, Some(90))),
+            MarketDataPacket::single(minute),
+            MarketDataPacket::single(image(instrument, 150)),
+            MarketDataPacket::single(loss),
+            MarketDataPacket::single(trade(instrument, 210, Some(190))),
+        ];
+        let stamped = venue_time_packets(&packets, supports_venue_time);
+        let times: Vec<_> = stamped.iter().map(MarketDataPacket::timestamp).collect();
+        assert_eq!(times, [90, 90, 90, 200, 200]);
     }
 
     #[test]

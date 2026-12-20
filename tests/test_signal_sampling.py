@@ -536,6 +536,18 @@ class SignalSamplingSpecTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     construct()
 
+    def test_accumulator_invalid_as_zero_defaults_to_existing_id(self) -> None:
+        clock = TimeClock(1)
+        default = Accumulator(clock, clock)
+        self.assertTrue(default.invalid_as_zero)
+        self.assertNotIn("invalid_as_zero", default.params)
+        self.assertEqual(default.id, Accumulator(clock, clock, invalid_as_zero=True).id)
+        strict = Accumulator(clock, clock, invalid_as_zero=False)
+        self.assertFalse(strict.invalid_as_zero)
+        self.assertNotEqual(default.id, strict.id)
+        with self.assertRaisesRegex(TypeError, "invalid_as_zero"):
+            Accumulator(clock, clock, invalid_as_zero="false")
+
     def test_bollinger_band_id_depends_on_output(self) -> None:
         inputs = (Midpoint("COINBASE.MONUSD"), TimeClock(1), Constant(20.0), Constant(2.0))
 
@@ -2611,6 +2623,69 @@ output_path.write_text("timestamp,value\\n1,2\\n")
                 header.split(",")[3:],
                 [x.id, doubled_clock.id, accumulator.id, "trade_signed_quantity"],
             )
+            self.assert_matches_fixture(output_path.read_text(), fixture_stem)
+
+    def test_binance_mon_accumulator_invalidation_csv_signal_sampling_uses_rust_engine(
+        self,
+    ) -> None:
+        instrument = "BINANCE.MONUSDTP"
+        clock = TimeClock(1)
+        tick_count = Accumulator(input_signal=clock, snap_signal=clock)
+        maybe_invalid = Cond(
+            condition=Expression("s0 == 13", [tick_count]),
+            signal_if_true=Invalid(),
+            signal_if_false=Constant(10.0),
+        )
+        reset_at_fifteen = Expression("s0 == 15", [tick_count])
+        maybe_snap = Cond(Expression("s0 == 13", [tick_count]), Invalid(), clock)
+        maybe_reset = Cond(Expression("s0 == 13", [tick_count]), Invalid(), reset_at_fifteen)
+        acc_default = Accumulator(input_signal=maybe_invalid, snap_signal=clock)
+        acc_no_reset = Accumulator(
+            input_signal=maybe_invalid, snap_signal=clock, invalid_as_zero=False
+        )
+        acc_with_reset = Accumulator(
+            input_signal=maybe_invalid,
+            snap_signal=clock,
+            reset_signal=reset_at_fifteen,
+            invalid_as_zero=False,
+        )
+        bid_price = BookField(instrument, "bid", "price", 0)
+        fields = [
+            clock,
+            tick_count,
+            maybe_invalid,
+            reset_at_fifteen,
+            acc_default,
+            acc_no_reset,
+            acc_with_reset,
+            Accumulator(Constant(10.0), maybe_snap),
+            Accumulator(maybe_snap, maybe_snap),
+            Accumulator(maybe_snap, maybe_snap, invalid_as_zero=False),
+            Accumulator(Constant(10.0), clock, maybe_reset),
+            Accumulator(Constant(10.0), clock, maybe_reset, invalid_as_zero=False),
+            bid_price,
+        ]
+        fixture_stem = "binance_perp_monusdt_accumulator_invalidation_2026-06-23_090000_090007"
+
+        with TemporaryDirectory() as tmpdir:
+            output_path = Path(tmpdir) / "samples.csv"
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[ClockSampler(500)],
+                start_ts="2026-06-23T09:00:00 GMT",
+                end_ts="2026-06-23T09:00:07 GMT",
+                output_path=str(output_path),
+                output_format="csv",
+            )
+
+            SignalSampling.run(
+                spec,
+                env={
+                    "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
+                },
+            )
+
             self.assert_matches_fixture(output_path.read_text(), fixture_stem)
 
     def test_kuru_monusdc_flip_order_created_csv_signal_sampling_uses_rust_engine(

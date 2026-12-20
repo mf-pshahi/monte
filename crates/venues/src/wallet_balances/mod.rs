@@ -1,6 +1,7 @@
 //! Read-only funding information for strategy telemetry. No signing or sends.
 //! Contract layouts follow the venue SDKs; amounts stay decimal strings.
 mod binance;
+mod bitget;
 mod evm;
 mod hellotrade;
 mod hyperliquid;
@@ -85,6 +86,13 @@ pub enum BalanceSource {
         api_key: String,
         api_secret: String,
     },
+    /// Bitget unified trading account and the position on `symbol`, its
+    /// USDT-settled perpetual.
+    Bitget {
+        rest_url: String,
+        symbol: String,
+        credentials: crate::bitget::BitgetCredentials,
+    },
     Bybit {
         rest_url: String,
         category: crate::bybit::Category,
@@ -114,6 +122,7 @@ pub enum BalanceSource {
     Polymarket(crate::polymarket::PolymarketBalanceParams),
     /// QFEX perpetual account (authenticated via HMAC-SHA256 headers).
     Qfex(crate::qfex::QfexBalanceParams),
+    Kalshi(crate::kalshi::KalshiBalanceParams),
 }
 
 /// Reads use a separate client and a bounded timeout.
@@ -148,9 +157,11 @@ impl BalanceReader {
             | BalanceSource::Binance { .. }
             | BalanceSource::Bybit { .. } => {}
             BalanceSource::Extended(_)
+            | BalanceSource::Bitget { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Polymarket(_)
             | BalanceSource::Qfex(_)
+            | BalanceSource::Kalshi(_)
             | BalanceSource::Travix { .. } => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("account identifier is empty"));
@@ -179,6 +190,9 @@ impl BalanceReader {
             }
             BalanceSource::Qfex(params) => {
                 crate::qfex::rest::read_wallet_balances_blocking(params)
+            }
+            BalanceSource::Kalshi(params) => {
+                crate::kalshi::fetch_kalshi_balances(params).map_err(EvmError::new)
             }
             BalanceSource::HelloTrade { api_url, native_id } => {
                 hellotrade::read_hellotrade_balances(api_url, &self.owner, native_id)
@@ -255,6 +269,11 @@ impl BalanceReader {
             } => binance::read_binance_balances(
                 rest_url, *category, symbol, base, quote, api_key, api_secret,
             ),
+            BalanceSource::Bitget {
+                rest_url,
+                symbol,
+                credentials,
+            } => bitget::read_bitget_balances(rest_url, symbol, credentials),
             BalanceSource::Bybit {
                 rest_url,
                 category,

@@ -58,7 +58,7 @@ strategy simulation.
 | `actors` | no | Actor configs. Each Actor has `type`, usually `instrument`, usually `valuation`, and actor-specific parameters. |
 | `signals` | no | Signal graph definitions used by Actors, PnL mark, and any composed Signals. |
 | `feeds` | no | Feed subscriptions. Python `Strategy` normally infers these from Actors and Signals. |
-| `feed_settings` | no | Instrument-to-settings map: what each feed does with its market data, such as `max_book_depth_bps`. See [Feed settings](../concepts/strategies/config.md#feed-settings). |
+| `feed_settings` | no | Instrument-to-settings map: per-instrument Engine book depth and feed policies (`max_book_depth_bps`, `seeding_mode`, `trades_lead_the_book`, `caps_book_depth`), applied uniformly across `signal_sampling`, `strategy_simulation`, and `monte_bot`. Also whether the strategy needs each feed's book (`requires_book`). See [Feed settings](../concepts/strategies/config.md#feed-settings). |
 | `global_position_projectors` | no | Projectors that convert instrument positions into equivalent positions for actors, combining exposure across correlated or multi-venue instruments into one common unit so actors can skew and cap aggregate risk. |
 | `max_short_position` | no | Optional per-instrument short limit (e.g. with a limit of `100` and a long position of `+50`, up to `150` of working and new sells is allowed because `150 - 50 = 100` net short exposure). When an instrument's working and new sell quantity, less its position, would exceed it, a blocked sell submit is dropped and a blocked sell `ModifyLimit` is converted to a `Cancel` of the stale resting sell order. Working sells are every sell that could still fill: resting, cancel pending until confirmed, and unanswered IOCs. |
 | `max_order_price_deviation_bps` | no | Optional instrument-to-basis-points (`1 bps = 0.01%`) price collar (a hard band around the market price to block fat-finger or stale-model orders). When set for an instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose price deviates further than this from the instrument's own book `Microprice` (opposite-size-weighted BBO midpoint, excluding own resting orders; falling back to best bid or ask when one-sided) are blocked, with a blocked `ModifyLimit` converted to a `Cancel`. Fails closed if the book has no valid external reference price. |
@@ -71,6 +71,19 @@ the account (see [Position At Startup](../operations/live-strategies.md#position
 and a simulation sets `starting_positions` in its spec. The removed
 `starting_position` and `starting_positions` fields still load at `0`, with a
 warning to delete them; any other value is rejected.
+
+`feed_settings.<instrument>` takes only these fields (unknown fields are rejected; every instrument must be one of the strategy's feeds):
+
+| Field | Meaning |
+| --- | --- |
+| `max_book_depth_bps` | Non-negative finite number of basis points from the midpoint kept on depth-capped level venues (`200` default; `0` keeps every level). |
+| `archive_source` | Select `native` or `external` archives for replay. |
+| `archive_channel` | Select an external archive channel. Implies `external` and cannot be combined with `native`. |
+| `seeding_mode` | Override how the feed becomes valid: `default` (venue default), `immediate` (seed on the first book update or non-empty book snapshot), or `wait_for_snapshot` (require a non-empty book snapshot). |
+| `trades_lead_the_book` | Boolean overriding `SourceExchange::trades_lead_the_book` for this instrument. |
+| `caps_book_depth` | Boolean overriding `SourceExchange::caps_book_depth` (whether `max_book_depth_bps` trimming applies to this instrument). |
+
+In live runs (`--live`, `--shadow-live`, `--live-sim`), `runtime.json` `feed_overrides.<instrument>` merges field-by-field on top of `strategy.json` `feed_settings.<instrument>`, which in turn overrides `SourceExchange` defaults.
 
 `pnl_monitor_params` takes only these fields:
 
@@ -100,21 +113,97 @@ must not contain `strategy` or `strategy_path`.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `strategy_id` | yes | Strategy identifier in `StrategyName:identifier` form. |
-| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`, `Polymarket`, `Qfex`, `Travix`, `Univ3`, or `Univ4`. |
+| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`, `Coinbase`, `Polymarket`, `Qfex`, `Kalshi`, `Travix`, `Univ3`, or `Univ4`. |
 | `venues` | one of `venue`, `venues` | A list of venue configs, for a strategy trading several venues: one per instrument its actors trade. Errors name each as `venues[i]`. See [Several Venues](../operations/live-strategies.md#several-venues). |
 | `onchain_blocks` | no | Which blocks on-chain feeds follow: `finalized` (the default) or `proposed`, on the live stream's proposed channel. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `post_trade` | no | Post-trade writer settings: `async_queue_capacity`. Output paths are not config; `monte_bot` writes to `--output-dir` (see [Output Files](../operations/live-strategies.md#output-files)), and `jsonl_path`, `actions_csv_path`, and `responses_csv_path` are rejected. |
-| `max_feed_silence_seconds` | no | Instrument-to-seconds map: how long a feed may go without an envelope before the live runtime marks it stale, for feeds that should not use the default of 30 s (90 s for an on-chain feed). Each instrument must be one of the strategy's feeds, and each limit positive. See [Silent Feeds](../architecture/feed-validity.md#silent-feeds). |
+| `max_feed_silence_seconds` | no | Backwards-compatible instrument-to-seconds map: how long a feed may go without an envelope before the live runtime marks it stale, for feeds that should not use the default of 30 s (90 s for an on-chain feed). May instead be set per instrument inside `feed_overrides.<instrument>.max_feed_silence_seconds` (cannot be set in both places for the same instrument). Each instrument must be one of the strategy's feeds, and each limit finite positive (at most `86400`). See [Silent Feeds](../architecture/feed-validity.md#silent-feeds). |
+| `feed_overrides` | no | Instrument-to-override map: per-feed live runtime overrides for NATS subject/channel routing, seeding policy, trade-impact behavior, book depth capping, arriving-data staleness limits, and silence timeouts. Policy fields merge field-by-field over `strategy.json` `feed_settings.<instrument>`. Each instrument must be one of the strategy's feeds. |
+
+`feed_overrides.<instrument>` takes only these fields (unknown fields are rejected):
+
+| Field | Meaning |
+| --- | --- |
+| `channel` | Override the channel token in `md.<venue>.<symbol>.<channel>` (for example `"bbo"`, `"proposed"`, or `"default"`). Must be a non-empty lowercase ASCII token matching `[a-z0-9_]` without leading or trailing `_`. Mutually exclusive with `subject`. |
+| `subject` | Explicit full NATS subject override (non-empty dot-separated ASCII tokens without whitespace or wildcards). Mutually exclusive with `channel`. |
+| `seeding_mode` | Override how the feed becomes valid (`default`, `immediate`, or `wait_for_snapshot`), taking precedence over `strategy.json` `feed_settings.<instrument>.seeding_mode`. Setting `"default"` explicitly reverts a strategy-level override to the venue default. |
+| `trades_lead_the_book` | Boolean overriding `strategy.json` `feed_settings.<instrument>.trades_lead_the_book` and `SourceExchange::trades_lead_the_book`. |
+| `caps_book_depth` | Boolean overriding `strategy.json` `feed_settings.<instrument>.caps_book_depth` and `SourceExchange::caps_book_depth`. |
+| `stale_age_seconds` | Finite positive number of seconds (at most `86400`) overriding the live arriving-data staleness limit (`30` s by default). Recovery requires arriving data younger than `min(2 s, stale_age_seconds / 2)`. When neither `feed_overrides.<instrument>.max_feed_silence_seconds` nor top-level `max_feed_silence_seconds` sets this instrument, its silence timeout also derives from `stale_age_seconds` (`stale_age_seconds` off-chain, `60 s + stale_age_seconds` on-chain). |
+| `max_feed_silence_seconds` | Finite positive number of seconds (at most `86400`) overriding how long this feed may go without an envelope before the live runtime marks it stale. Equivalent to top-level `max_feed_silence_seconds.<instrument>` and mutually exclusive with it for the same instrument; always takes precedence over `stale_age_seconds` silence derivation. |
+
+Example `runtime.json` combining three common `feed_overrides` patterns:
+
+```json
+{
+  "strategy_id": "Strategy:btc_example",
+  "venue": {
+    "type": "Binance",
+    "instrument": "BINANCE.BTCUSDTP",
+    "tick_size": 0.1,
+    "symbol": "BTCUSDT",
+    "leverage": 5
+  },
+  "feed_overrides": {
+    "BINANCE.BTCUSDTP": {
+      "channel": "bbo",
+      "seeding_mode": "immediate",
+      "trades_lead_the_book": false,
+      "caps_book_depth": false,
+      "stale_age_seconds": 2.0
+    },
+    "BINANCE.BTCUSDT": {
+      "subject": "custom.gateway.btcusdt.bbo",
+      "seeding_mode": "immediate",
+      "stale_age_seconds": 1.0
+    },
+    "OKX.BTCUSDTP": {
+      "stale_age_seconds": 1.0,
+      "max_feed_silence_seconds": 10.0
+    }
+  }
+}
+```
+
+- **Custom channel override (`BINANCE.BTCUSDTP`):** subscribes to an
+  external publisher on `md.binance.btcusdtp.bbo`, seeds immediately on the
+  first book update or non-empty book snapshot, disables trade-to-book
+  adjustment and book-depth capping, and marks arriving data stale after `2.0` s
+  (recovering under `1.0` s; silence timeout also derives to `2.0` s). Monte's
+  native Binance recorder already arbitrates `@bookTicker` / Spot SBE
+  `@bestBidAsk` onto the `.default` channel; see
+  [Binance Market Data](../venues/market-data/binance.md).
+- **External gateway on a custom subject (`BINANCE.BTCUSDT`):** subscribes
+  directly to `custom.gateway.btcusdt.bbo`, seeds immediately, and tightens
+  arriving-data staleness and derived silence limits to `1.0` s (recovering
+  under `0.5` s).
+- **Decoupled staleness and silence (`OKX.BTCUSDTP`):** enforces a `1.0` s
+  arriving-data staleness limit (`stale_age_seconds`) while allowing up to
+  `10.0` s between envelopes via `max_feed_silence_seconds` inside the same
+  `feed_overrides` entry (existing configs using top-level
+  `max_feed_silence_seconds` remain supported).
+
+**Out-of-order off-chain packet guard:** within a publisher session on an
+already-seeded off-chain feed, `monte_bot` drops non-empty, non-recorder
+`BookSnapshot` packets (such as full-book/BBO replacement quotes) whose
+timestamp is strictly older than the highest packet timestamp already seen in
+that session before mutating the book (logging a power-of-two rate-limited
+warning). Incremental book updates, trades, empty `BookSnapshot` unseed
+markers, synthetic 1-minute recorder book images, snapshots on unseeded feeds,
+and distinct updates sharing the latest timestamp remain preserved, and a new
+`publisher_session_id` resets the session watermark. See
+[Per-Feed Overrides And Custom Feeds](../operations/live-strategies.md#per-feed-overrides-and-custom-feeds)
+for subject-resolution rules and validation commands.
 
 Every venue type also takes `private_key_env`, the environment variable its
 signing key is read from (default `STRATEGY_PRIVATE_KEY`), except `Okx`,
-`Based`, `Binance`, `Bybit`, and `Qfex`,
+`Based`, `Binance`, `Bitget`, `Bybit`, `Qfex`, and `Kalshi` (which defaults to `KALSHI_PRIVATE_KEY_PEM`),
 which use API credentials instead of a wallet key. Venues may share a
 key only where their nonces cannot collide: at most one venue per key sends
 its own transactions (Crystal, `Kuru2` with `order_entry` `direct`),
 at most one signs Kuru Relay intents (`Kuru2` through Relay), and an
 AftermathPerps, HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase,
-Polymarket, QFEX, or Travix venue shares its key with nothing.
+Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
 
 `venue` fields by `type`:
 
@@ -178,6 +267,9 @@ Polymarket, QFEX, or Travix venue shares its key with nothing.
   `shutdown_grace_secs`, `api_key_env` (default `BINANCE_API_KEY`), and
   `api_secret_env` (default `BINANCE_API_SECRET`); see
   [Binance Live](../venues/order-entry/binance.md).
+- `Bitget`: `instrument` (`BITGET.<SYMBOL>P`; USDT-settled perpetuals only), `symbol`
+  (such as `ETHUSDT`), `tick_size`, and `leverage` (a whole number >= 1); for the optional
+  fields see [Bitget Order Entry](../venues/order-entry/bitget.md#configuration).
 - `Based`: `instrument`, `tick_size`, `symbol`, optional `category` (`spot`
   or `perp`, inferred from `instrument` when omitted; perpetuals are live on
   Based API), `leverage` (perp only), `target_base_quantity` (spot only), and
@@ -199,6 +291,14 @@ Polymarket, QFEX, or Travix venue shares its key with nothing.
   `true`), `api_key_env` (default `QFEX_API_KEY`), `api_secret_env` (default
   `QFEX_API_SECRET`), and `shutdown_grace_secs`; see
   [QFEX Order Entry](../venues/order-entry/qfex.md).
+- `Kalshi`: `instrument` (`KALSHI.<TICKER>` or `KALSHI.PERP.<BASE><QUOTE>P`),
+  `ticker`, `tick_size`, `target_base_quantity` (required for `event`,
+  forbidden for `perp`), and optionally `category` (`event` default, or `perp`),
+  `environment` (`prod` or `demo`), `subaccount` (`0`–`63`),
+  `self_trade_prevention`, `cancel_order_on_pause` (default `true`), `rest_url`,
+  `websocket_url`, `api_key_env` (default `KALSHI_API_KEY_ID`),
+  `private_key_env` (default `KALSHI_PRIVATE_KEY_PEM`), and
+  `shutdown_grace_secs`; see [Kalshi Order Entry](../venues/order-entry/kalshi.md).
 - `Travix`: `instrument`, `pair_name` (contract pair symbol such as `MON-USDC`),
   `tick_size`, and optionally `network` (`mainnet` or `staging`), `rest_url`,
   `websocket_url`, `leverage`, `margin_type` (`1` isolated or `2` cross),
@@ -240,7 +340,7 @@ configuration.
 | `samplers` | no | Samplers that decide when a sample is written, such as `BookSampler`, `TradeSampler`, `ClockSampler`, `EOPSignalSampler`, `ImpulseSampler`, and `EndSampler`. |
 | `lookaheads` | no | Lookahead columns: a signal's value at a later time, added to each sample. |
 | `feeds` | no | Feed instruments. Python helpers infer these from Signals, samplers, and lookaheads. |
-| `feed_settings` | no | Instrument-to-settings map, as in the strategy config. |
+| `feed_settings` | no | Instrument-to-settings map (`max_book_depth_bps`, `seeding_mode`, `trades_lead_the_book`, `caps_book_depth`), matching the strategy config so offline sampling shares the same Engine feed policies as simulation and live runs. `requires_book` has no effect on a sample. |
 | `init_ts` | no | Warmup start timestamp. Market data before `start_ts` updates Signals but does not write rows. |
 | `start_ts` | no | Sampling start timestamp. |
 | `end_ts` | no | Sampling end timestamp. |
@@ -317,15 +417,15 @@ Top-level simulation fields:
 | `init_ns` | no | Warmup timestamp. Must be less than or equal to `start_ns`. |
 | `default_tick_size` | yes | Positive default tick size. |
 | `tick_sizes` | no | Instrument-specific tick-size overrides. |
-| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
-| `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
+| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bitget and Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
+| `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bitget and Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
 | `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
 | `gas` | no | KURU2 instrument-to-gas map, for `direct` order entry. An instrument not listed pays no gas. See [Gas](#gas). |
 | `simulator` | yes unless `simulators` is used | Single executable-instrument simulator config. |
 | `simulators` | yes unless `simulator` is used | Multiple simulator configs. Use either `simulator` or `simulators`, not both. |
 | `output` | no | Output paths for single-case specs. |
 
-A simulated instrument also takes its minimum order quantity from its recording (Kuru `min_size`, HelloTrade `min_quantity`, Lighter `min_base_amount`, Extended `min_order_size`, Kraken `min_base_amount`, OKX `min_size * contract_value`, Binance and Based `min_qty`, Bybit `min_order_qty`, Coinbase `base_min_size`, Polymarket `min_order_size`, QFEX `min_quantity`, Travix `min_quantity`), where its segments carry it.
+A simulated instrument also takes its minimum order quantity from its recording (Kuru `min_size`, HelloTrade `min_quantity`, Lighter `min_base_amount`, Extended `min_order_size`, Kraken `min_base_amount`, OKX `min_size * contract_value`, Binance and Based `min_qty`, Bitget `min_size`, Bybit `min_order_qty`, Coinbase `base_min_size`, Polymarket `min_order_size`, QFEX `min_quantity`, Travix `min_quantity`), where its segments carry it.
 
 ### Gas
 
@@ -346,8 +446,8 @@ are split into calls as live KURU2 order entry splits them.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `instrument` | required | Instrument whose order book the simulator executes against. |
-| `submit_latency_to_md_ms` | `0` | Delay from Strategy submit decision to simulated exchange visibility. |
-| `cancel_latency_to_md_ms` | `0` | Delay from Strategy cancel decision to simulated exchange visibility. |
+| `submit_latency_to_md_ms` | required | Delay from Strategy submit decision to simulated exchange visibility. Explicit `0` is valid. |
+| `cancel_latency_to_md_ms` | required | Delay from Strategy cancel decision to simulated exchange visibility. Explicit `0` is valid. |
 | `modify_latency_to_md_ms` | `cancel_latency_to_md_ms` | Delay for modify-style requests. |
 | `fill_delta_vs_md_ms` | `0` | Timestamp delta between the market-data event that caused a fill and when the fill response is visible to Strategy. Negative values model venues where your private fill acknowledgement arrives faster than the public market-data trade print; they use simulator lookahead and require submit, cancel, and modify latencies to be at least `-fill_delta_vs_md_ms`. |
 | `level_cancel_ahead_exponent` | `2` | Level (L2) venues only: because aggregate level feeds do not reveal whether a cancel came from ahead of or behind your order in the price queue, the simulator models the share of a level's canceled quantity taken from ahead of a simulated order as `(ahead / level) ^ exponent`. Must be positive and finite; `1` spreads cancels evenly through the queue. |

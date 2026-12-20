@@ -9,14 +9,14 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 | **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` · no gas |
 | **Order types** | Limit `Gtc`, post-only `Alo`, `Ioc` (`post_only` not required) |
 | **Client order IDs** | Yes (128-bit `cloid`, pre-ack cancels supported) |
-| **Native modify** | `batchModify` by cloid (new cloid/oid, **pipelined**, crossing cancels parent) |
+| **Native modify** | `batchModify` by cloid (same cloid, new oid, **pipelined**, crossing cancels parent) |
 | **Fills** | `userFills` WS stream |
 | **Fees** | Reported per fill (negative for maker rebate on perps; `fills_report_fees: true`; fee config keys refused) |
 | **Position & margin** | Perps: cross margin (`leverage` required via `updateLeverage`, position from `clearinghouseState`). HIP-4 outcomes: fully collateralized (`leverage` refused, `target_base_quantity` required, share balance from `spotClearinghouseState` under `+<encoding>`) |
 | **Startup** | Cancels own coin; resting orders on another coin stop startup |
 | **Shutdown** | Per-order `cancelByCloid` in one batch (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | `scheduleCancel` (30 s horizon, refreshed every 15 s) |
-| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, settles via `orderStatus` + fill history, verifies position (`clearinghouseState` or `spotClearinghouseState`), re-arms `scheduleCancel` |
+| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position (`clearinghouseState` or `spotClearinghouseState`), re-arms `scheduleCancel` if enabled |
 | **Market data** | [Hyperliquid Market Data](../market-data/hyperliquid.md) |
 
 ::: warning Watch out
@@ -24,7 +24,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 - **Mind the address request budget:** Hyperliquid allows 10,000 actions + 1 per USDC traded, then 1 every 10 s; every order and cancel counts, batched or not. A `modify` Quoter spends 1 action per reprice vs. 2 for `cancel_and_submit`. Startup logs budget used.
 - **No local pacing & strict price/notional checks:** perp orders under 10 USDC or off the 5-significant-figure tick grid (and HIP-4 outcome orders under 1 USDC, outside `(0, 1)`, or with fractional shares) fail fast as local checks (3 in a row stop the strategy). Rate-limit rejections trigger strategy backoff via `rate_limited`.
 - **HIP-4 auto-settlement at expiry:** HyperCore automatically settles expired outcome shares into USDC (removing `+<encoding>` from `spotClearinghouseState`). Flatten and shut down strategy processes before expiry so settlement does not surface as an unexplained position change during recovery.
-- **Dead-man switch requires 1,000,000 USDC cumulative volume:** below that threshold Hyperliquid refuses `scheduleCancel`; startup logs a warning and continues without it.
+- **Dead-man switch** defaults to `warn`. Startup can continue without venue-side cancellation protection after a volume or request budget refusal. Set `MONTE_HL_DMS_REFUSAL_POLICY=strict` to require the switch or `off` to skip it entirely.
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -34,19 +34,20 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | Aspect | Behavior |
 | --- | --- |
 | **Client order IDs** | 128-bit `cloid` (run start time + counter) chosen before send; cancels use `cancelByCloid` with `"f": true` (fast-cancel mempool priority, safe because no trigger orders are placed) |
-| **Pre-ack cancels** | Cancel before send removes locally (`CancelAccepted`, nothing sent); cancelling the child of an unsent modify cancels the parent instead. Early cancel refused as never placed while order is live retries once (at ack if unacknowledged); 80/80 ordered after placement on testnet |
+| **Pre-ack cancels** | Cancel before send removes the order locally (`CancelAccepted`). Canceling an unsent modify cancels its parent. For a fresh placement, an early cancel refused as never placed retries once after acknowledgment. |
+| **Cancels during modifies** | One cancel covers the shared `cloid`. If another version survives, a queued cancel follows it. An in-flight or accepted cancel waits for the terminal update. A refusal applies to the surviving order even if the original target has ended. |
 | **Batching** | Queued requests batch as one action per kind (one cancel action, one order action per TIF, one signature each; address budget still counts every order) |
 | **In-flight limit** | Up to **64** posts await replies at once; more wait in the venue |
 | **Post-only** | Sends `Alo`; crossing rejects count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
 | **IOC** | Unmatched IOC expires (Hyperliquid calls it a rejection, not counted toward submit-rejects) |
-| **Modify (`batchModify`)** | Names old order by cloid and gives new order its own cloid (new `oid`). Supports [pipelined modifies](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::Unordered`). Out-of-order modify rolls back (`Cannot modify canceled or filled order`) without overwriting newer price. Crossing post-only child cancels old order and rejects new (`Error placing new order during modify`). Modify of gone order places nothing |
+| **Modify (`batchModify`)** | Reuses the original cloid with a new `oid`. Supports [pipelined modifies](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::Unordered`). An older modify can land last. The Quoter rechecks the surviving order against the latest signal. Crossing post-only child cancels old order and rejects new (`Error placing new order during modify`). Modify of gone order places nothing |
 | **Price grid** | Perps: at most `6 - szDecimals` decimals and ≤ 5 significant figures unless whole (e.g. BTC `szDecimals=5` quotes whole dollars). HIP-4 outcomes: strictly in `(0, 1)`, at most 5 decimals and ≤ 5 significant figures; never rounded |
 | **Size & notional limits** | Perps: min notional **10 USDC**, lots of `10^-szDecimals`. HIP-4 outcomes: min notional **1 USDC**, whole shares (`szDecimals=0`), `asset = 100_000_000 + encoding`. Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation uses same rules) |
 | **Rate limits** | No local pacing; budget/congestion rejections (text-matched via `is_rate_limited`) map to `rate_limited` → strategy [rate-limit backoff](../../architecture/prod-strategy-architecture.md#rate-limits) |
 
 ## Fills and Fees
 
-- **Acceptance:** placement reply or first order update accepts the order.
+- **Acceptance** comes from the placement reply or first order update. For modifies sharing a `cloid`, the reply or recovery history identifies the version by `oid`. A buffered `open` update supplies the venue acceptance time before buffered fills are applied.
 - **Fills:** from `userFills`, deduplicated by trade ID. Fills name only `oid`, so a fill arriving before its order's ack waits for it.
 - **Order end:** terminal order update reports total filled quantity; order ends once fills sum to that total. Unrequested cancels (e.g. STP, margin) map to `Expired`.
 - **Fees:** from each fill's `fee` (negative for maker rebate on perps; HIP-4 outcomes pay 0 on opening/minting and spot-tier × `(1 + deployerFeeScale)` on closing/settling, charged in USDC). `maker_fee_bps` and `taker_fee_bps` are refused.
@@ -59,36 +60,82 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Startup and Shutdown
 
-Startup, before any order:
+Every startup reconciles the account before allowing new orders.
 
 1. Reads coin from `meta` (perps) or `outcomeMeta` (HIP-4 outcomes), checks instrument ID, USDC quote (outcomes), leverage (perps), and `tick_size` (for perps, checked against `allMids`; for outcomes, any tick in `(0, 1)` with ≤ 5 decimals is valid without requiring a mid).
-2. Lists `openOrders`; any order on another coin stops startup.
-3. Cancels resting orders on this coin by `oid` and re-reads the account.
-4. Sets cross-margin leverage (perps only; skipped for HIP-4 outcomes), reads starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes), and logs request budget used.
-5. Opens WebSocket and subscribes to `orderUpdates` and `userFills`.
-6. Arms `scheduleCancel` dead-man switch (30 s horizon; warns and continues disabled if below 1,000,000 USDC cumulative volume).
+2. Lists `openOrders`, cancels orders on this coin by `oid`, and confirms they are gone. Orders on other coins stop startup.
+3. Sets cross-margin leverage for perps and logs the request budget.
+4. Opens the WebSocket and subscribes to `orderUpdates` and `userFills`.
+5. Repeats the open-order check and cancellation to catch orders that became visible during setup.
+6. Reads the current position as the new session's starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes). A failed position read stops startup.
+7. Applies the dead-man switch policy from `MONTE_HL_DMS_REFUSAL_POLICY`.
+
+| Policy | Startup behavior |
+| --- | --- |
+| `warn` (default) | Attempts to arm. If Hyperliquid refuses because cumulative volume is below 1,000,000 USDC or the cumulative request budget is exhausted, logs a warning and continues without the switch. Other arm errors stop startup. |
+| `strict` | Requires a successful arm, even after a previous refusal. Unrecognized values also select this policy. |
+| `off` | Sends no `scheduleCancel` requests. Saves the startup request and 5,760 refresh attempts per full day, but leaves orders without this protection if the process crashes or disconnects. |
+
+After a tolerated refusal, later `warn` sessions skip arming for that account and network until the process restarts. Disabled sessions skip refresh, recovery re-arm and shutdown disarm. Once armed, a refresh failure triggers recovery and a failed re-arm stops the session under both `warn` and `strict`.
 
 Shutdown:
 
 | Event | Behavior |
 | --- | --- |
-| **Graceful shutdown** | Per-order `cancelByCloid` in one batch (Hyperliquid has no immediate cancel-all) |
+| **Graceful shutdown** | Per-order `cancelByCloid` in batches (Hyperliquid has no immediate cancel-all) |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
-| **Dead-man switch** | `scheduleCancel` (30 s horizon), refreshed every 15 s (5 s timeout); disarmed (omitting `time`) only after a clean shutdown or successful fatal REST sweep |
-| **Fatal / drop sweep** | `cancelByCloid` over socket (if connected), then REST sweep of open orders on the coin; switch stays armed if REST sweep fails |
+| **Dead-man switch** | `scheduleCancel` (30 s horizon), refreshed every 15 s (5 s timeout); disarmed (omitting `time`) only when `openOrders` confirms an empty account and no reconciliation is pending |
+| **Fatal / drop sweep** | `cancelByCloid` over socket (if connected), then a REST sweep even when no local orders remain. If it finds resting orders, shutdown requires a fresh empty read after canceling them. A failed read or remaining order prevents disarm. |
 
 ## Failures and Recovery
 
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Rate limits** (budget / L1 congestion) | Backoff | Text-matched (`is_rate_limited`) → `rate_limited` backoff; other refusals map to `venue_error` |
-| **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, settles via `orderStatus` + fill history, verifies position, and re-arms `scheduleCancel` |
+| **Missing post reply** | Recoverable | After 15 seconds, reconnect and settle outstanding orders even if other WebSocket traffic continues. |
+| **Ambiguous modify history** | Fatal | If multiple unanswered requests match the same venue order after reconnect, cancel and stop to avoid misattributing fills. |
+| **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` if enabled |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `scheduleCancel` cannot be re-armed |
-| **Unknown fill or unexplained state** | Fatal | Socket cancels + REST open-orders sweep (disarming switch only if sweep succeeds) and stop |
+| **Unexpected open order on this coin** | Recoverable | Block new orders, cancel by venue order ID, and reconcile. An unresolved order or unexpected fill stops the worker. |
+| **Unknown fill or unexplained state** | Fatal | Socket cancels + REST open-orders sweep and stop |
 | **Account liquidation** | Fatal | Socket cancels + REST sweep and stop (fills against another user's liquidation are normal) |
-| **Unsettled acknowledged order** | Fatal | Socket cancels + REST sweep and stop |
+| **Unsettled sent order** | Fatal | Keep the remaining quantity reserved, report unresolved IDs, attempt socket cancels and a REST sweep, and stop |
 | **Position mismatch after recovery** | Fatal | Socket cancels + REST sweep and stop |
 | **Reused ECDSA `r`** | Fatal | Never sent; stops the venue (see [Nonces](#implementation-notes)) |
+
+### Reconnect and restart
+
+Orders whose socket write never started are rejected as unsent on disconnect,
+including later batches after a failed write. The failed write itself has an
+unknown outcome. A `MissingOrder` cancel reply, `unknownOid` lookup, failed read, empty book or
+flat position cannot establish the outcome of a sent placement or modify.
+During recovery the worker retries cancels by venue order ID for resting
+orders on the coin. Trading resumes only after terminal outcomes and fills
+agree, the position matches and a fresh read shows no orders resting on the coin.
+
+Order settlement and position confirmation each have a 30-second retry
+budget. Each phase reads immediately and then waits 1, 2, 4 and up to 8
+seconds between passes, shortening the final wait at the deadline. Fill
+history starts five seconds before the oldest unresolved order. A failed
+read or an untracked venue order ID restores the original recovery window.
+The worker must resolve a failed fill read even if net inventory matches.
+Closing the last tracked order keeps the worker listening for queued updates
+through the rest of the wait.
+When recovering orders, the worker keeps checking for resting orders at
+one-second intervals during both phases, even if the first position read fails. A new open order during
+position verification interrupts the wait and triggers recovery again.
+The worker pings the socket during recovery waits without refreshing
+`scheduleCancel`. A persistent rate limit or position mismatch still stops recovery.
+
+A new process runs the startup checks automatically. It has no record of the
+previous process's unresolved client order IDs. The checks cover orders visible
+at the exchange and the current position. An earlier request could still
+arrive after the final check. If the WebSocket reports an unexpected open
+order, the worker can cancel it by venue order ID even when the client ID
+is missing or `openOrders` has yet to list it. Trading stays blocked until
+the venue confirms cancellation, the position matches and the account has
+no resting orders. If recovery stopped with unresolved orders, use
+the IDs in the shutdown log to check order history and fills before restarting.
 
 ## Timestamps
 

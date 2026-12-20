@@ -33,6 +33,7 @@ Running a strategy (onboarding, config, env vars):
 - [Failures](#failures)
 - [Lost Replies](#lost-replies)
 - [Shutdown Sweep](#shutdown-sweep)
+- [Optional Maker Fees](#optional-maker-fees)
 - [Configuration](#configuration)
 - [Code Map](#code-map)
 
@@ -335,6 +336,34 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
 - A process killed without a graceful shutdown skips the sweep; the next
   startup's cancels are the backstop, as before.
 - Direct order entry has no sweep.
+
+## Optional Maker Fees
+
+For an account with a Relay maker grant, use a nonblocking callback to read
+the strategy's current fees. This keeps Kuru-specific fees out of Monte's
+generic execution interface.
+
+```rust
+use monte_venues::kuru::KuruRelayFees;
+use std::num::NonZeroU128;
+
+let client = client.with_relay_fee_provider(|_cancels, _submits| KuruRelayFees {
+    prio_fee_wei: NonZeroU128::new(45_000_000_000),
+    fastlane_bid_wei: NonZeroU128::new(50_000_000_000_000_000),
+});
+```
+
+For dynamic fees, the callback can read from a shared struct. Update it on
+the strategy thread so another thread can't change fees between decision
+and submission. Monte reads fees synchronously before queuing each cancel-only
+or all-post-only packed call. Retries reuse those fees.
+
+IOC, taking-capable calls, onboarding and the shutdown sweep skip the callback.
+The optional fields are positive decimal strings at the top level of the
+WebSocket request, not part of the signed payload. Relay checks both supplied
+values against its limits, then uses `prioFeeWei` on ordinary routes or
+`fastlaneBidWei` on FastLane routes. Omit either with `None` to keep its
+default. Without a callback, the request is unchanged.
 
 ## Configuration
 

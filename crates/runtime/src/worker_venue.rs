@@ -3,8 +3,8 @@
 //! them, and the size limits each sits behind.
 
 use crate::{
-    RuntimeBuildError, aftermath_perps, atlas, based, binance, bybit, coinbase, crystal, hellotrade,
-    hyperliquid, kraken, lighter, okx, univ3, univ4,
+    RuntimeBuildError, aftermath_perps, atlas, based, binance, bitget, bybit, coinbase, crystal,
+    hellotrade, hyperliquid, kraken, lighter, okx, univ3, univ4,
 };
 use monte_config::VenueConfig;
 use monte_execution::{ExecutionLimits, GuardedExecutionVenue};
@@ -97,6 +97,10 @@ pub fn build_worker_live_venue(
             let (live, order_rules) = binance::build_binance_live_venue(config)?;
             Ok((live, binance::binance_shutdown_grace(venue), order_rules))
         }
+        VenueConfig::Bitget(venue) => {
+            let (live, order_rules) = bitget::build_bitget_live_venue(venue)?;
+            Ok((live, bitget::bitget_shutdown_grace(venue), order_rules))
+        }
         VenueConfig::Bybit(venue) => {
             let (live, order_rules) = bybit::build_bybit_live_venue(config)?;
             Ok((live, bybit::bybit_shutdown_grace(venue), order_rules))
@@ -108,6 +112,10 @@ pub fn build_worker_live_venue(
         VenueConfig::Qfex(venue) => {
             let (live, order_rules) = crate::qfex::build_qfex_live_venue(config)?;
             Ok((live, crate::qfex::qfex_shutdown_grace(venue), order_rules))
+        }
+        VenueConfig::Kalshi(venue) => {
+            let (live, order_rules) = crate::kalshi::build_kalshi_live_venue(config)?;
+            Ok((live, crate::kalshi::kalshi_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Travix(venue) => {
             let (live, order_rules) = crate::travix::build_travix_live_venue(config)?;

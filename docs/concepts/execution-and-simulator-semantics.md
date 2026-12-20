@@ -84,8 +84,8 @@ Each simulator config has one executable instrument and these timing fields:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `submit_latency_to_md_ms` | `0` | Delay from a submit decision until the order is visible on the replay timeline. |
-| `cancel_latency_to_md_ms` | `0` | Delay from a cancel decision until the cancel reaches the simulated exchange. |
+| `submit_latency_to_md_ms` | required | Delay from a submit decision until the order is visible on the replay timeline. Explicit `0` is valid. |
+| `cancel_latency_to_md_ms` | required | Delay from a cancel decision until the cancel reaches the simulated exchange. Explicit `0` is valid. |
 | `modify_latency_to_md_ms` | `cancel_latency_to_md_ms` | Delay from a modify decision until it reaches the simulated exchange. |
 | `fill_delta_vs_md_ms` | `0` | Shift of the fill response timestamp relative to the market-data event that caused the fill. May be negative. |
 | `level_cancel_ahead_exponent` | `2` | On a level venue, the share of a level's cancel taken from ahead of a simulated order is `(ahead / level) ^ exponent`. See [fills](#submit-cancel-modify-and-fill-behavior). |
@@ -186,7 +186,12 @@ Rows without a venue time keep the clock moving rather than jumping it:
 - **A row has no venue time when its `timestampNs` equals its receive time**,
   which is what a recorder writes when the venue sent none, as on its own
   minute book images.
-- **Such an update takes the venue time of the update before it** on its
+- **An untimed empty book that marks a lost feed clears liquidity at receive
+  time.** Backdating the loss would remove liquidity from earlier simulated
+  orders. The simulator treats an untimed empty snapshot as a loss unless
+  it is explicitly tagged as a recorder image. Nonempty minute images and
+  tagged recorder images follow the rule below.
+- **Other untimed updates take the venue time of the update before them** on their
   instrument: a minute image shows the book as of the update before it.
   Before an instrument's first venue time it takes that one, or its receive
   time if earlier. An instrument with no venue time at all stays on receive
@@ -236,7 +241,7 @@ The other venues are refused:
   venue time disagrees with our clock.
 - **Lighter:** some trades' venue time is seconds before they arrive (p99
   3.4 s on `LIGHTER.BTCUSDCP`), not when they matched.
-- **On chain (Kuru, KURU2, Crystal, SLIPSTREAM, UNIV3, UNIV4) and HelloTrade:** an
+- **On chain (Kuru, KURU2, Crystal, PENDLE, SLIPSTREAM, UNIV3, UNIV4) and HelloTrade:** an
   on-chain event's time is its block's whole second and its place in the block
   decides its order, and HelloTrade's replay does not read its venue time.
 - **Extended:** deferred until multi-hour live recordings characterize clock
@@ -244,17 +249,26 @@ The other venues are refused:
 - **QFEX:** deferred because `level2` snapshots carry ~45 ms higher publish
   delay than real-time `trade` prints, so venue-time ordering can invert
   trade-vs-book arrival without further clock characterization.
+- **Kalshi:** deferred (`supports_venue_time = false`) until live recordings
+  characterize clock monotonicity and book-vs-trade publish skew.
 - **Travix:** `v1_orderbook` frames carry no venue timestamp, and Travix has no
   simulator queue model until live book-vs-trade ordering is measured.
 - **Polymarket:** book updates (`price_change` and post-trade `book`) lead
   `last_trade_price`, whose `timestamp` reflects its later publish time (~24 ms
   after match), so receive time is the common clock.
-- **CDC, KuCoin, Upbit, SLIPSTREAM, and Databento:** market-data-only (no simulator queue
+- **CDC, KuCoin, Upbit, PENDLE, SLIPSTREAM, and Databento:** market-data-only (no simulator queue
   model).
 
-Replay holds the whole run's packets for a simulator on venue time, as it
-does for a negative `fill_delta_vs_md_ms`. It loads them only through the
-run's end, by receive time, so the simulator misses whatever the venue did
+When every simulator uses venue time, replay keeps the whole run's updates
+only for simulated instruments in the requested feed list. It reads those
+feeds twice, first for matching and then alongside the reference feeds for
+the strategy. Both passes use the same 60-second receive-time windows from
+`init_ns`, preserving file order within each window. A mix of venue and
+receive clocks or a receive-time simulator with negative
+`fill_delta_vs_md_ms` still buffers all feeds.
+
+Venue-time replay reads through the run's end by receive time, so the
+simulator misses whatever the venue did
 in the run's last moments that reached the recorder after the end: the
 feed's delay in the table above, 0.1–0.3 s at the median and more in a
 burst. A fill or reject in that window is not simulated.

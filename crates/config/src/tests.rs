@@ -282,6 +282,112 @@ fn parses_feed_settings_with_zero_for_every_level() {
         config.feed_settings[&InstrumentId::from("COINBASE.MONUSD")].max_book_depth_bps,
         Some(0.0)
     );
+    assert!(
+        config.feed_settings[&InstrumentId::from("COINBASE.MONUSD")].requires_book,
+        "a strategy needs a feed's book unless its settings say otherwise"
+    );
+    assert!(FeedSettings::default().requires_book);
+}
+
+#[test]
+fn parses_feed_settings_for_a_feed_whose_book_is_not_required() {
+    let json = VALID_STRATEGY.replace(
+        "      \"pnl_monitor_params\": {",
+        "      \"feed_settings\": {\"COINBASE.MONUSD\": {\"requires_book\": false}},\n      \"pnl_monitor_params\": {",
+    );
+
+    let config = StrategyConfig::from_json(&json).expect("valid");
+
+    let coinbase = InstrumentId::from("COINBASE.MONUSD");
+    let settings = &config.feed_settings[&coinbase];
+    assert!(!settings.requires_book);
+    assert_eq!(settings.max_book_depth_bps, None);
+    assert!(!config.feed_requires_book(&coinbase));
+    assert!(config.feed_requires_book(&InstrumentId::from("OKX.MONUSDT")));
+}
+
+#[test]
+fn validates_archive_source_and_channel_in_feed_settings() {
+    use serde_json::json;
+
+    // Valid SignalSamplingConfig combinations: explicit external + channel,
+    // channel-only (implies external), and explicit native without channel.
+    let valid_sampling = sampling_json(json!({
+        "feeds": [
+            {"instrument": "BINANCE.BTCUSDT"},
+            {"instrument": "EXT_MODEL.MONUSDC"},
+            {"instrument": "COINBASE.MONUSD"}
+        ],
+        "feed_settings": {
+            "BINANCE.BTCUSDT": {
+                "archive_source": "external",
+                "archive_channel": "bbo_v1-a"
+            },
+            "EXT_MODEL.MONUSDC": {
+                "archive_channel": "default"
+            },
+            "COINBASE.MONUSD": {
+                "archive_source": "native"
+            }
+        }
+    }));
+    let parsed = SignalSamplingConfig::from_json(&valid_sampling).expect("valid sampling config");
+    assert_eq!(
+        parsed.feed_settings[&InstrumentId::from("BINANCE.BTCUSDT")].archive_source,
+        Some(ArchiveSource::External)
+    );
+    assert_eq!(
+        parsed.feed_settings[&InstrumentId::from("BINANCE.BTCUSDT")]
+            .archive_channel
+            .as_deref(),
+        Some("bbo_v1-a")
+    );
+    assert_eq!(
+        parsed.feed_settings[&InstrumentId::from("EXT_MODEL.MONUSDC")].archive_source,
+        None
+    );
+    assert_eq!(
+        parsed.feed_settings[&InstrumentId::from("COINBASE.MONUSD")].archive_source,
+        Some(ArchiveSource::Native)
+    );
+
+    // Invalid channel tokens must be rejected.
+    for bad_channel in ["", "BBO", "bad/ch", "bad.ch", "bad ch", "../bbo"] {
+        let invalid = sampling_json(json!({
+            "feeds": [{"instrument": "BINANCE.BTCUSDT"}],
+            "feed_settings": {
+                "BINANCE.BTCUSDT": {
+                    "archive_source": "external",
+                    "archive_channel": bad_channel
+                }
+            }
+        }));
+        let err = SignalSamplingConfig::from_json(&invalid)
+            .expect_err(&format!("expected channel {bad_channel:?} to be rejected"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("feed_settings.BINANCE.BTCUSDT.archive_channel"),
+            "unexpected error for {bad_channel:?}: {msg}"
+        );
+    }
+
+    // Native archive source cannot be combined with archive_channel.
+    let native_with_channel = sampling_json(json!({
+        "feeds": [{"instrument": "BINANCE.BTCUSDT"}],
+        "feed_settings": {
+            "BINANCE.BTCUSDT": {
+                "archive_source": "native",
+                "archive_channel": "bbo"
+            }
+        }
+    }));
+    let err = SignalSamplingConfig::from_json(&native_with_channel)
+        .expect_err("native + archive_channel must be rejected");
+    assert!(
+        err.to_string()
+            .contains("feed_settings.BINANCE.BTCUSDT.archive_channel"),
+        "{err}"
+    );
 }
 
 /// Strategy files written before the glossary rename use `pnl_valuation` and
