@@ -417,6 +417,7 @@ impl OrderManager {
         let internal_order_id = event.internal_order_id().clone();
         if !self.orders.contains_key(&internal_order_id) && self.was_pruned(&internal_order_id) {
             if let OrderEvent::Filled {
+                fill_id,
                 side,
                 price,
                 quantity,
@@ -425,6 +426,7 @@ impl OrderManager {
             {
                 return Err(OrderManagerError::PrunedOrderFill {
                     internal_order_id,
+                    fill_id,
                     side,
                     price,
                     quantity,

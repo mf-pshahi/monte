@@ -2136,13 +2136,19 @@ fn late_non_fill_events_for_pruned_order_are_ignored_and_fills_error() {
         pruned_fill_err,
         OrderManagerError::PrunedOrderFill {
             ref internal_order_id,
+            ref fill_id,
             side: Side::Buy,
             price,
             quantity,
-        } if internal_order_id == &bid && (price - 99.5).abs() < 1e-12 && (quantity - 1.0).abs() < 1e-12
+        } if internal_order_id == &bid
+            && fill_id == "very-late-fill"
+            && (price - 99.5).abs() < 1e-12
+            && (quantity - 1.0).abs() < 1e-12
     ));
     assert!(
-        pruned_fill_err.to_string().contains("Buy 1 @ 99.5"),
+        pruned_fill_err
+            .to_string()
+            .contains("fill_id=very-late-fill, Buy 1 @ 99.5"),
         "{pruned_fill_err}"
     );
 

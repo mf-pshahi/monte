@@ -11,6 +11,7 @@ pub enum OrderManagerError {
     UnknownOrder(InternalOrderId),
     PrunedOrderFill {
         internal_order_id: InternalOrderId,
+        fill_id: String,
         side: Side,
         price: f64,
         quantity: f64,
@@ -33,13 +34,14 @@ impl fmt::Display for OrderManagerError {
             }
             Self::PrunedOrderFill {
                 internal_order_id,
+                fill_id,
                 side,
                 price,
                 quantity,
             } => {
                 write!(
                     f,
-                    "fill received for pruned order {internal_order_id} ({side:?} {quantity} @ {price}); reconciliation required"
+                    "fill received for pruned order {internal_order_id} (fill_id={fill_id}, {side:?} {quantity} @ {price}); reconciliation required"
                 )
             }
             Self::InvalidTransition {
