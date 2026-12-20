@@ -520,7 +520,7 @@ pub(super) fn graceful_shutdown<V: LiveVenue>(
         let open_instruments = runtime.open_order_instruments();
         (result, open_instruments)
     })) {
-        Ok((result, open_instruments)) => (result, Some(open_instruments)),
+        Ok((result, open_instruments)) => (result, (reason != "panic").then_some(open_instruments)),
         Err(payload) => (
             Err(CliError::Live(format!(
                 "shutdown cancels panicked: {}",

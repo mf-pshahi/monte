@@ -452,6 +452,7 @@ impl BinanceOrders {
                 && order.ending.is_none()
             {
                 order.cancel = CancelState::None;
+                order.cancel_early = false;
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
                     timestamp: now_ns,
                     internal_order_id: id.clone(),
@@ -493,6 +494,7 @@ impl BinanceOrders {
                         && order.ending.is_none()
                     {
                         order.cancel = CancelState::None;
+                        order.cancel_early = false;
                         events.push(VenueEvent::local(OrderEvent::CancelRejected {
                             timestamp: now_ns,
                             internal_order_id: id.clone(),

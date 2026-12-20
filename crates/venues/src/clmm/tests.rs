@@ -450,6 +450,73 @@ fn cancel_all_after_reverted_replace_expires_the_restored_parent() {
 }
 
 #[test]
+fn cancel_all_after_reverted_replace_expires_partially_filled_restored_parent() {
+    let mut venue = pending_replace();
+    let params = v4_params();
+    venue
+        .cancel_all(vec![CancelOrderRequest {
+            timestamp: 3_100,
+            internal_order_id: InternalOrderId::from("lim-2"),
+            venue_order_id: None,
+            actor_id: ActorId::from("actor"),
+            instrument: params.instrument,
+            side: Side::Sell,
+        }])
+        .unwrap();
+    let replace_tx = venue.transport().sent[1].0.clone();
+    let cancel_tx = venue.transport().sent[2].0.clone();
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: replace_tx,
+        timestamp: 4_000,
+        success: false,
+        logs: vec![],
+    });
+    // Restored parent (deposited 50 base) partially filled for 10 base (40 base
+    // remaining, 0.30 USDC received) when cancelAll burned it.
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: cancel_tx,
+        timestamp: 4_001,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&EXECUTOR),
+            topics: vec![
+                event_topic_hex(LIMIT_CANCELED_SIG),
+                params.target.pool_key_hash_hex(),
+                topic_u64(1),
+            ],
+            data: words_hex(&[
+                uint_word(40_000_000_000_000_000_000),
+                uint_word(300_000),
+                uint_word(0),
+                uint_word(0),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    let events = venue.try_poll().unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                OrderEvent::CancelRejected { reason: RejectReason::BatchRolledBack, .. },
+                OrderEvent::Rejected { .. },
+                OrderEvent::Filled {
+                    internal_order_id: fill_id,
+                    quantity,
+                    left_book: false,
+                    ..
+                },
+                OrderEvent::Expired { internal_order_id: exp_id, .. }
+            ] if fill_id.as_str() == "lim-1"
+                && exp_id.as_str() == "lim-1"
+                && (*quantity - 10.0).abs() < 1e-9
+        ),
+        "unexpected events: {events:?}"
+    );
+}
+
+#[test]
 fn atomic_replace_accepts_the_child() {
     let mut venue = pending_replace();
     let pool_hash_hex = v4_params().target.pool_key_hash_hex();

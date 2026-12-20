@@ -908,4 +908,166 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
     let mut clean_stats = ShadowLiveStats::default();
     let _ = super::live::graceful_shutdown(&mut clean_runtime, &mut clean_stats, "signal").unwrap();
     assert_eq!(clean_sweeps.load(Ordering::SeqCst), 0);
+
+    // A panic shutdown still sweeps healthy Worker venues even with zero tracked open orders.
+    let panic_sweeps = Arc::new(AtomicUsize::new(0));
+    let panic_sweeps_hook = Arc::clone(&panic_sweeps);
+    let panic_params = ClmmPoolParams {
+        instrument: InstrumentId::from(UNIV4_INST),
+        chain_id: 143,
+        target: ClmmTarget::V4 {
+            pool_manager: POOL_MANAGER,
+            key: PoolKey {
+                currency0: [0; 20],
+                currency1: [0x44; 20],
+                fee: 500,
+                tick_spacing: 10,
+                hooks: [0; 20],
+            },
+        },
+        executor: EXECUTOR,
+        base_decimals: 18,
+        quote_decimals: 6,
+        fee_pips: 500,
+        tick_spacing: 10,
+        range_tick_spacings: 1,
+        inverted: false,
+    };
+    let panic_clmm = ClmmExecutionVenue::new(
+        SlowCancelTransport {
+            pool_hash_hex: panic_params.target.pool_key_hash_hex(),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            receipts: Vec::new(),
+            next_tx: 0,
+            place_confirmed: false,
+        },
+        panic_params,
+    )
+    .unwrap()
+    .with_fatal_sweep(Box::new(move |_| {
+        panic_sweeps_hook.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }));
+    let panic_worker = spawn_clmm_live_venue(
+        "UNIV4",
+        "test-univ4-panic",
+        panic_clmm,
+        ClmmLiveSettings {
+            poll_interval: Duration::from_millis(5),
+            max_consecutive_poll_failures: 5,
+        },
+    )
+    .unwrap();
+    let panic_multi = MultiLiveVenue::new(vec![(
+        InstrumentId::from(UNIV4_INST),
+        LiveVenueSlot::Worker(Box::new(guard(panic_worker, None, None))),
+    )])
+    .unwrap();
+    let panic_engine = build_strategy_engine_starting_at(
+        &config,
+        &SignalRegistry::with_builtins(),
+        0,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut panic_runtime = LiveRuntime::new(
+        StrategyRunner::new(panic_engine, panic_multi, RuntimePostTradeSink::disconnected()),
+        &config,
+        Duration::from_millis(25),
+    )
+    .unwrap();
+    let mut panic_stats = ShadowLiveStats::default();
+    let _ = super::live::graceful_shutdown(&mut panic_runtime, &mut panic_stats, "panic").unwrap();
+    assert_eq!(panic_sweeps.load(Ordering::SeqCst), 1);
+
+    // An unhealthy Worker whose fatal sweep already failed must surface that
+    // cached error during shutdown even when OrderManager tracks zero open orders.
+    struct FailingPollTransport;
+    impl ChainTransport for FailingPollTransport {
+        fn send(&mut self, _data: Vec<u8>, _gas_limit: u64) -> Result<String, ExecutionError> {
+            Err(ExecutionError::new("transport failed"))
+        }
+
+        fn poll(&mut self) -> Result<Vec<ChainReceipt>, ExecutionError> {
+            Err(ExecutionError::new("poll failed"))
+        }
+    }
+
+    let fatal_sweeps = Arc::new(AtomicUsize::new(0));
+    let fatal_sweeps_hook = Arc::clone(&fatal_sweeps);
+    let fatal_params = ClmmPoolParams {
+        instrument: InstrumentId::from(UNIV4_INST),
+        chain_id: 143,
+        target: ClmmTarget::V4 {
+            pool_manager: POOL_MANAGER,
+            key: PoolKey {
+                currency0: [0; 20],
+                currency1: [0x44; 20],
+                fee: 500,
+                tick_spacing: 10,
+                hooks: [0; 20],
+            },
+        },
+        executor: EXECUTOR,
+        base_decimals: 18,
+        quote_decimals: 6,
+        fee_pips: 500,
+        tick_spacing: 10,
+        range_tick_spacings: 1,
+        inverted: false,
+    };
+    let fatal_clmm = ClmmExecutionVenue::new(FailingPollTransport, fatal_params)
+        .unwrap()
+        .with_fatal_sweep(Box::new(move |_| {
+            fatal_sweeps_hook.fetch_add(1, Ordering::SeqCst);
+            Err(ExecutionError::new("cached sweep rpc failure"))
+        }));
+    let fatal_worker = spawn_clmm_live_venue(
+        "UNIV4",
+        "test-univ4-fatal-sweep",
+        fatal_clmm,
+        ClmmLiveSettings {
+            poll_interval: Duration::from_millis(5),
+            max_consecutive_poll_failures: 1,
+        },
+    )
+    .unwrap();
+    let fatal_multi = MultiLiveVenue::new(vec![(
+        InstrumentId::from(UNIV4_INST),
+        LiveVenueSlot::Worker(Box::new(guard(fatal_worker, None, None))),
+    )])
+    .unwrap();
+    let fatal_engine = build_strategy_engine_starting_at(
+        &config,
+        &SignalRegistry::with_builtins(),
+        0,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut fatal_runtime = LiveRuntime::new(
+        StrategyRunner::new(fatal_engine, fatal_multi, RuntimePostTradeSink::disconnected()),
+        &config,
+        Duration::from_millis(25),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fatal_runtime.runner.venue.check_health().is_ok() {
+        assert!(Instant::now() < deadline, "worker never marked unhealthy");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut fatal_stats = ShadowLiveStats::default();
+    let err = super::live::graceful_shutdown(&mut fatal_runtime, &mut fatal_stats, "venue_error")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cached sweep rpc failure"),
+        "expected cached fatal sweep error, got: {err}"
+    );
+    assert_eq!(
+        fatal_sweeps.load(Ordering::SeqCst),
+        1,
+        "fatal sweep must not run a second time on shutdown"
+    );
 }

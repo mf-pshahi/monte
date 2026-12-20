@@ -1601,3 +1601,161 @@ fn check_late_cancel_reply(code: i64, message: &str, expect_fatal: bool) {
         monte_execution::OrderStatus::Canceled
     );
 }
+
+#[test]
+fn modify_api_error_does_not_rollback_parent_with_pending_cancel_ending() {
+    use super::orders::RestCallResult;
+    use monte_actors::OrderIntent;
+    use monte_execution::{OrderManager, OrderRequest, OrderStatus};
+
+    let mut orders = test_based_orders();
+    let mut manager = OrderManager::new("s");
+    let instrument = InstrumentId::from("BASED.BTCUSDTP");
+    let OrderRequest::Submit(req) = manager
+        .apply_intents(
+            [OrderIntent::SubmitLimit {
+                actor_id: "quoter".into(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 48_000.0,
+                quantity: 0.002,
+                post_only: true,
+            }],
+            10,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected submit")
+    };
+    let parent_id = req.internal_order_id.clone();
+    let sub = orders.submit(&req, 10).unwrap();
+    let parent_cloid = sub
+        .params
+        .iter()
+        .find(|(k, _)| *k == "newClientOrderId")
+        .unwrap()
+        .1
+        .clone();
+    for ev in orders
+        .on_submit_reply(
+            &parent_id,
+            RestCallResult::Ok(json!({ "orderId": 3001, "status": "NEW", "updateTime": 100 })),
+            11,
+        )
+        .unwrap()
+    {
+        manager.apply_order_event(ev.event).unwrap();
+    }
+
+    let OrderRequest::Replace(rep) = manager
+        .apply_intents(
+            [OrderIntent::ModifyLimit {
+                actor_id: "quoter".into(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 48_001.0,
+                quantity: 0.002,
+            }],
+            12,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected replace")
+    };
+    let child_id = rep.submit.internal_order_id.clone();
+    orders.replace(&rep, 12).unwrap();
+
+    // Shutdown cancel-all cancels the parent with a partial fill before the
+    // TRADE frame arrives and before the modify API error returns.
+    let cancel_ev = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 200,
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": parent_cloid,
+                    "i": 3001,
+                    "x": "CANCELED",
+                    "X": "CANCELED",
+                    "p": "48000",
+                    "q": "0.00200",
+                    "l": "0",
+                    "L": "0",
+                    "z": "0.001",
+                    "n": "0",
+                    "N": "USDT",
+                    "m": false,
+                    "t": -1,
+                    "T": 200
+                }
+            }),
+            13,
+        )
+        .unwrap();
+    assert!(cancel_ev.is_empty());
+
+    // Modify refusal must reject only the child and leave the parent waiting
+    // for its pending fill instead of emitting CancelRejected(BatchRolledBack).
+    let mod_ev = orders
+        .on_modify_reply(
+            &parent_id,
+            &child_id,
+            RestCallResult::ApiError {
+                status: Some(400),
+                code: -5022,
+                msg: "Due to the order could not be executed as maker, the Post Only order will be rejected.".into(),
+            },
+            14,
+        )
+        .unwrap();
+    assert_eq!(mod_ev.len(), 1);
+    assert!(matches!(
+        &mod_ev[0].event,
+        OrderEvent::Rejected { internal_order_id, .. } if internal_order_id == &child_id
+    ));
+    for ev in mod_ev {
+        manager.apply_order_event(ev.event).unwrap();
+    }
+
+    // Trailing partial fill flushes the parent's deferred CancelAccepted.
+    let fill_ev = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 190,
+                "T": 190,
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": parent_cloid,
+                    "S": "BUY",
+                    "o": "LIMIT",
+                    "f": "GTX",
+                    "q": "0.002",
+                    "p": "48000",
+                    "x": "TRADE",
+                    "X": "PARTIALLY_FILLED",
+                    "i": 3001,
+                    "l": "0.001",
+                    "z": "0.001",
+                    "L": "48000",
+                    "N": "USDT",
+                    "n": "0.0072",
+                    "T": 190,
+                    "t": 9002,
+                    "m": true
+                }
+            }),
+            15,
+        )
+        .unwrap();
+    assert_eq!(fill_ev.len(), 2);
+    for ev in fill_ev {
+        manager.apply_order_event(ev.event).unwrap();
+    }
+    let parent = manager.live_order(&parent_id).unwrap();
+    assert_eq!(parent.status, OrderStatus::Canceled);
+    assert!((parent.filled_quantity - 0.001).abs() < 1e-12);
+}
