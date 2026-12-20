@@ -16,6 +16,7 @@ pub enum OrderManagerError {
         price: f64,
         quantity: f64,
     },
+    MultipleOrderErrors(Vec<OrderManagerError>),
     InvalidTransition {
         internal_order_id: InternalOrderId,
         status: OrderStatus,
@@ -43,6 +44,15 @@ impl fmt::Display for OrderManagerError {
                     f,
                     "fill received for pruned order {internal_order_id} (fill_id={fill_id}, {side:?} {quantity} @ {price}); reconciliation required"
                 )
+            }
+            Self::MultipleOrderErrors(errors) => {
+                for (index, error) in errors.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str("; ")?;
+                    }
+                    error.fmt(f)?;
+                }
+                Ok(())
             }
             Self::InvalidTransition {
                 internal_order_id,

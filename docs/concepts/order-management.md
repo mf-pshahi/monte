@@ -100,10 +100,14 @@ ID.
   state, in market time, so a long run does not keep every order it placed.
   A fill that arrives for a canceled order later than that no longer
   matches it.
-- A later non-fill event for a pruned order is ignored. A late fill for a
-  pruned order returns `OrderManagerError::PrunedOrderFill` (failing closed so
-  position cannot drift silently). An event for an order the manager never
-  created is still `OrderManagerError::UnknownOrder`.
+- The order manager ignores later non-fill events for a pruned order. If it
+  receives a fill for that order, it returns `OrderManagerError::PrunedOrderFill`
+  with the fill ID for reconciliation. The runner applies and records the
+  other valid fills in the same live poll without running Actors or sending
+  requests, then reports the error. On KURU2, a market-data fill that cannot
+  be matched after pruning can expire with a warning before it reaches the
+  order manager. An event for an order the manager never created still
+  returns `OrderManagerError::UnknownOrder`.
 - `Filled` orders are kept.
 
 ```mermaid

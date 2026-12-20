@@ -380,12 +380,19 @@ where
                     )
                 })
                 .unzip();
-            let group_cycles = match context {
-                Some((fair_values, books)) => {
-                    self.engine
-                        .on_order_events_with_context(events, fair_values, books)?
+            let group_cycles = match self.engine.process_order_group(events, context) {
+                Ok(cycles) => cycles,
+                Err(failure) => {
+                    // Preserve the other fills in a drained poll without sending orders.
+                    for (cycle, (timing, follows)) in failure.cycles.iter().zip(timings) {
+                        self.write_order_event_cycle_post_trade_records(
+                            cycle,
+                            self.complete_response_timing(timing),
+                            follows,
+                        )?;
+                    }
+                    return Err(failure.error.into());
                 }
-                None => self.engine.on_order_events(events)?,
             };
             for (index, (cycle, (timing, venue_ts_follows))) in
                 group_cycles.iter().zip(timings).enumerate()

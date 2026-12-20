@@ -83,7 +83,7 @@ pub struct StrategyEngineCycle {
     pub action_records: Vec<ActionRecord>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StrategyEngineOrderEventCycle {
     pub response_order_event: Option<OrderEvent>,
     pub applied_order_event: Option<OrderEvent>,
@@ -93,6 +93,22 @@ pub struct StrategyEngineOrderEventCycle {
     pub order_requests: Vec<OrderRequest>,
     pub action_records: Vec<ActionRecord>,
     pub fill_record: Option<FillRecord>,
+}
+
+/// Responses already applied before a group failed. The runner can write
+/// these records, but must not dispatch any requests for the group.
+pub(crate) struct OrderEventGroupFailure {
+    pub error: OrderManagerError,
+    pub cycles: Vec<StrategyEngineOrderEventCycle>,
+}
+
+impl From<OrderManagerError> for OrderEventGroupFailure {
+    fn from(error: OrderManagerError) -> Self {
+        Self {
+            error,
+            cycles: Vec::new(),
+        }
+    }
 }
 
 /// The order intents a cycle acted on, the requests they became, and their
@@ -785,9 +801,8 @@ impl StrategyEngine {
         &mut self,
         events: Vec<OrderEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
-        let fair_values = self.signal_snapshots();
-        let books = self.aggregate_books();
-        self.on_order_events_with_context(events, &fair_values, &books)
+        self.process_order_group(events, None)
+            .map_err(|failure| failure.error)
     }
 
     /// Applies every event, in order, then runs the Actors once on the state
@@ -805,6 +820,28 @@ impl StrategyEngine {
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
+        self.process_order_group(events, Some((fair_values, books)))
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn process_order_group(
+        &mut self,
+        events: Vec<OrderEvent>,
+        context: Option<(
+            &BTreeMap<SignalId, SignalSnapshot>,
+            &BTreeMap<InstrumentId, BookEvent>,
+        )>,
+    ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderEventGroupFailure> {
+        let snapshots;
+        let aggregate;
+        let (fair_values, books) = match context {
+            Some(context) => context,
+            None => {
+                snapshots = self.signal_snapshots();
+                aggregate = self.aggregate_books();
+                (&snapshots, &aggregate)
+            }
+        };
         #[cfg(feature = "profiling")]
         let order_event_start = profile_start(self.profile.enabled());
         let prior_mode = self.strategy.state.mode;
@@ -812,8 +849,22 @@ impl StrategyEngine {
         let mut actor_order_events = Vec::new();
         let mut last_applied: Option<OrderEvent> = None;
         let mut last_fill: Option<OrderEvent> = None;
+        let mut errors = Vec::new();
         for event in events {
-            let (cycle, actor_order_event) = self.apply_order_event(event, fair_values, books)?;
+            let (cycle, actor_order_event) = match self.apply_order_event(event, fair_values, books) {
+                Ok(applied) => applied,
+                Err(error @ OrderManagerError::PrunedOrderFill { .. }) => {
+                    errors.push(error);
+                    // Keep subsequent responses aligned with their venue timings.
+                    cycles.push(StrategyEngineOrderEventCycle::default());
+                    continue;
+                }
+                Err(error) if errors.is_empty() => return Err(error.into()),
+                Err(error) => {
+                    errors.push(error);
+                    break;
+                }
+            };
             if let Some(applied_order_event) = &cycle.applied_order_event {
                 if matches!(applied_order_event, OrderEvent::Filled { .. }) {
                     last_fill = Some(applied_order_event.clone());
@@ -822,6 +873,16 @@ impl StrategyEngine {
             }
             actor_order_events.extend(actor_order_event);
             cycles.push(cycle);
+        }
+        // Position may be incomplete. Do not run Actors or issue requests.
+        if !errors.is_empty() {
+            self.sync_resting_orders_if_dirty();
+            let error = if errors.len() == 1 {
+                errors.pop().expect("one error")
+            } else {
+                OrderManagerError::MultipleOrderErrors(errors)
+            };
+            return Err(OrderEventGroupFailure { error, cycles });
         }
         if let Some(last_applied) = last_applied {
             let timestamp = last_applied.timestamp();
