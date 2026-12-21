@@ -11,6 +11,7 @@ use monte_config::{
     ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
     PriceChangeMode, QuoterConfig, StrategyConfig,
 };
+use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{ActorId, BookEvent, InstrumentId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
 use monte_signals::{SignalNotification, SignalSnapshot};
@@ -755,7 +756,6 @@ impl StrategyRuntime {
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
         mut actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
     ) {
-        let mut projected_sell_quantities = None;
         // In cancel-only modes, still evaluate Actors when the book is empty or
         // the valuation has no snapshot, so Quoters can cancel resting orders
         // (for example, orders accepted before public book depth arrives).
@@ -832,15 +832,18 @@ impl StrategyRuntime {
                 let Some(intent) = self.gate_intent(intent, Some(&ctx.book)) else {
                     continue;
                 };
-                let Some(intent) =
-                    self.clamp_reduce_position_intent(intent, slot, &projected_open_quantities)
+                let shared = match &intent {
+                    OrderIntent::ModifyLimit { side, .. } => shared_modify_quantity(slot, *side),
+                    _ => 0.0,
+                };
+                let open = projected_open_quantities
+                    .entry(slot.instrument.clone())
+                    .or_default();
+                let Some(intent) = self.clamp_reduce_position_intent(intent, slot, *open, shared)
                 else {
                     continue;
                 };
-                if let Some(intent) =
-                    self.gate_short_capacity(intent, slot, &mut projected_sell_quantities)
-                {
-                    record_projected_open_intent(&intent, &mut projected_open_quantities);
+                if let Some(intent) = self.reserve_open_quantity(intent, open, shared) {
                     intents.push(intent);
                 }
             }
@@ -863,17 +866,14 @@ impl StrategyRuntime {
         &self,
         intent: OrderIntent,
         slot: &ActorSlot,
-        projected_open: &BTreeMap<InstrumentId, InstrumentOpenQuantity>,
+        total_open: InstrumentOpenQuantity,
+        shared: f64,
     ) -> Option<OrderIntent> {
         if self.state.mode != StrategyMode::ReducePosition {
             return Some(intent);
         }
         let reducible = self.position_for_instrument(&slot.instrument).abs();
         let slack = 1e-9 * reducible.max(1.0);
-        let total_open = projected_open
-            .get(&slot.instrument)
-            .copied()
-            .unwrap_or_default();
         match intent {
             OrderIntent::SubmitLimit {
                 actor_id,
@@ -926,13 +926,8 @@ impl StrategyRuntime {
                 price,
                 quantity,
             } => {
-                let own_ioc = match side {
-                    Side::Buy => slot.in_flight_ioc.buy,
-                    Side::Sell => slot.in_flight_ioc.sell,
-                };
-                let own_open = open_quantity_of(&slot.resting_orders, side) + own_ioc;
-                let other_open = (total_open.on_side(side) - own_open).max(0.0);
-                let remaining = (reducible - other_open).max(0.0);
+                // An ungrouped parent may fill before its replacement rests.
+                let remaining = (reducible - (total_open.on_side(side) - shared)).max(0.0);
                 let clamped = if quantity <= remaining + slack {
                     Some(quantity)
                 } else {
@@ -981,7 +976,9 @@ impl StrategyRuntime {
                 .filter(|slot| slot.instrument == instrument)
             {
                 for order in slot.resting_orders.iter().filter(|order| {
-                    order.side == Side::Sell && order.status == ActorOrderStatus::PendingCancel
+                    order.side == Side::Sell
+                        && order.status == ActorOrderStatus::PendingCancel
+                        && order.modify_group != Some(ModifyGroup::AwaitingFill)
                 }) {
                     excess -= order.remaining_quantity;
                 }
@@ -1123,69 +1120,60 @@ impl StrategyRuntime {
         crate::price_collar::gate_price_collar(self, intent, book)
     }
 
-    fn gate_short_capacity(
+    /// Use the same reservation for the short limit and for later Actors.
+    /// A smaller shared replacement frees no capacity until the venue answers.
+    fn reserve_open_quantity(
         &self,
         intent: OrderIntent,
-        slot: &ActorSlot,
-        projected_sell_quantities: &mut Option<BTreeMap<InstrumentId, f64>>,
+        open: &mut InstrumentOpenQuantity,
+        shared: f64,
     ) -> Option<OrderIntent> {
-        let Some(max_short_position) = self.state.max_short_position else {
-            return Some(intent);
-        };
-
-        let sell_quantity = match &intent {
+        let (instrument, side, quantity) = match &intent {
             OrderIntent::SubmitLimit {
-                side: Side::Sell,
+                instrument,
+                side,
                 quantity,
                 ..
-            } => *quantity,
-            OrderIntent::SubmitIoc {
-                side: Side::Sell,
-                quantity,
-                ..
-            } => *quantity,
-            OrderIntent::ModifyLimit {
-                side: Side::Sell,
-                quantity,
-                ..
-            } => {
-                // Only shared-cloid pipelined modifies (ModifyGroup::Shared)
-                // reuse one order slot atomically. Ungrouped modifies count
-                // full child quantity until the parent reaches a terminal state.
-                if let Some(existing) = shared_modify_resting_quantity(slot, Side::Sell) {
-                    (*quantity - existing).max(0.0)
-                } else {
-                    *quantity
-                }
             }
+            | OrderIntent::SubmitIoc {
+                instrument,
+                side,
+                quantity,
+                ..
+            }
+            | OrderIntent::ModifyLimit {
+                instrument,
+                side,
+                quantity,
+                ..
+            } => (instrument, *side, *quantity),
             _ => return Some(intent),
         };
-
-        // Only the first capacity-checked sell needs the working-order scan.
-        // Later Actors must see earlier reservations from this same phase.
-        let projected_sell_quantity = projected_sell_quantities
-            .get_or_insert_with(|| self.working_sell_quantities())
-            .entry(slot.instrument.clone())
-            .or_insert(0.0);
-        let next_projected_sell_quantity = *projected_sell_quantity + sell_quantity;
-        let position = self.position_for_instrument(&slot.instrument);
-        if short_exposure(position, next_projected_sell_quantity) > max_short_position {
-            return match intent {
-                OrderIntent::ModifyLimit {
-                    actor_id,
-                    instrument,
-                    side,
-                    ..
-                } => Some(OrderIntent::Cancel {
-                    actor_id,
-                    instrument,
-                    side,
-                }),
-                _ => None,
-            };
+        let added = (quantity - shared).max(0.0);
+        match side {
+            Side::Buy => open.buy += added,
+            Side::Sell => {
+                let next = open.sell + added;
+                if let Some(limit) = self.state.max_short_position
+                    && short_exposure(self.position_for_instrument(instrument), next) > limit
+                {
+                    return match intent {
+                        OrderIntent::ModifyLimit {
+                            actor_id,
+                            instrument,
+                            side,
+                            ..
+                        } => Some(OrderIntent::Cancel {
+                            actor_id,
+                            instrument,
+                            side,
+                        }),
+                        _ => None,
+                    };
+                }
+                open.sell = next;
+            }
         }
-
-        *projected_sell_quantity = next_projected_sell_quantity;
         Some(intent)
     }
 
@@ -1208,40 +1196,6 @@ fn working_sell_quantity_of(orders: &[RestingOrder]) -> f64 {
     open_quantity_of(orders, Side::Sell)
 }
 
-fn record_projected_open_intent(
-    intent: &OrderIntent,
-    projected_open: &mut BTreeMap<InstrumentId, InstrumentOpenQuantity>,
-) {
-    let (instrument, side, quantity) = match intent {
-        OrderIntent::SubmitLimit {
-            instrument,
-            side,
-            quantity,
-            ..
-        }
-        | OrderIntent::SubmitIoc {
-            instrument,
-            side,
-            quantity,
-            ..
-        }
-        | OrderIntent::ModifyLimit {
-            instrument,
-            side,
-            quantity,
-            ..
-        } => (instrument, *side, *quantity),
-        OrderIntent::Cancel { .. }
-        | OrderIntent::CancelOrder { .. }
-        | OrderIntent::CancelAllForActor { .. } => return,
-    };
-    let entry = projected_open.entry(instrument.clone()).or_default();
-    match side {
-        Side::Buy => entry.buy += quantity,
-        Side::Sell => entry.sell += quantity,
-    }
-}
-
 fn clamp_to_rules(remaining: f64, price: f64, rules: &OrderSizeRules) -> Option<f64> {
     let on_grid = rules.on_grid(remaining);
     (on_grid > 0.0 && rules.meets_minimum(on_grid, price)).then_some(on_grid)
@@ -1251,23 +1205,34 @@ fn short_exposure(position: f64, working_sell_quantity: f64) -> f64 {
     (working_sell_quantity - position).max(0.0)
 }
 
-fn shared_modify_resting_quantity(slot: &ActorSlot, side: Side) -> Option<f64> {
-    let order = preferred_resting_order(&slot.resting_orders, side)?;
-    let Some(ModifyGroup::Shared(root)) = &order.modify_group else {
-        return None;
+/// The first modify establishes the group using the original submit's ID,
+/// just as OrderManager does when creating the replacement.
+fn shared_modify_quantity(slot: &ActorSlot, side: Side) -> f64 {
+    if !venue_capabilities_for_instrument(&slot.instrument).pipelines_modifies() {
+        return 0.0;
+    }
+    let Some(order) = preferred_resting_order(&slot.resting_orders, side) else {
+        return 0.0;
     };
-    // The existing exposure already includes the largest version sharing `root`.
-    Some(
-        slot.resting_orders
-            .iter()
-            .filter(|other| {
-                other.modify_group == order.modify_group
-                    || (other.modify_group.is_none() && &other.internal_order_id == root)
-            })
-            .map(|other| other.remaining_quantity)
-            .fold(order.remaining_quantity, f64::max),
-    )
+    let root = match &order.modify_group {
+        Some(ModifyGroup::Shared(root)) => root,
+        None => &order.internal_order_id,
+        Some(ModifyGroup::AwaitingFill) => return 0.0,
+    };
+    slot.resting_orders
+        .iter()
+        .filter(|other| {
+            other.side == side
+                && match &other.modify_group {
+                    Some(ModifyGroup::Shared(id)) => id == root,
+                    None => &other.internal_order_id == root,
+                    Some(ModifyGroup::AwaitingFill) => false,
+                }
+        })
+        .map(|other| other.remaining_quantity)
+        .fold(0.0, f64::max)
 }
+
 fn drawdown_params_from_config(config: &PnlMonitorParams) -> DrawdownParams {
     DrawdownParams::new(
         config.drawdown_reduce.unwrap_or(0.0),

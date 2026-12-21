@@ -9114,3 +9114,242 @@ fn empty_batch_skips_order_processing_after_submit_backoff() {
     assert_eq!(engine.profile.collect_cycle.count, 1);
     assert_eq!(engine.profile.order_manager_apply_intents.count, 0);
 }
+
+mod modify_exposure {
+    use super::*;
+
+    fn quoter(id: &str, instrument: &InstrumentId) -> ActorSlot {
+        ActorSlot::new(
+            Box::new(Quoter::with_price_change_mode_and_post_only(
+                ActorParams::new(
+                    id,
+                    instrument.clone(),
+                    10.,
+                    monte_actors::IterationLimits::quoter(1., 2., 0.),
+                    120.,
+                    0.1,
+                    0.1,
+                ),
+                0.1,
+                monte_actors::QuoterPriceChangeMode::Modify,
+                true,
+            )),
+            "Midpoint:fair",
+            instrument.clone(),
+            0.01,
+        )
+    }
+
+    fn rest(
+        manager: &mut OrderManager,
+        instrument: &InstrumentId,
+        id: &str,
+        side: Side,
+        quantity: f64,
+    ) -> InternalOrderId {
+        let req = manager
+            .apply_intents(
+                [OrderIntent::SubmitLimit {
+                    actor_id: ActorId::from(id),
+                    instrument: instrument.clone(),
+                    side,
+                    price: if side == Side::Buy { 90. } else { 110. },
+                    quantity,
+                    post_only: true,
+                }],
+                10,
+            )
+            .unwrap();
+        let parent = req[0].internal_order_id().clone();
+        manager
+            .apply_order_event(OrderEvent::Accepted {
+                timestamp: 11,
+                internal_order_id: parent.clone(),
+                venue_order_id: VenueOrderId::from(id),
+                transaction_hash: None,
+            })
+            .unwrap();
+        parent
+    }
+
+    fn collect(
+        runtime: &mut StrategyRuntime,
+        manager: &OrderManager,
+        instrument: &InstrumentId,
+    ) -> Vec<OrderIntent> {
+        runtime.sync_resting_orders(manager);
+        let books = BTreeMap::from([(
+            instrument.clone(),
+            BookEvent::new(
+                instrument.clone(),
+                vec![BookLevel::new(99.9, 100.)],
+                vec![BookLevel::new(100.1, 100.)],
+            ),
+        )]);
+        runtime.collect_actor_intents(fair_value(100., true), &books)
+    }
+
+    #[test]
+    fn reduce_position_reserves_both_legs_only_for_ungrouped_modifies() {
+        for (venue, position, expected) in [
+            ("KURU2.MONUSDC", -10., 0.),
+            ("KURU2.MONUSDC", -14., 4.),
+            ("HYPERLIQUID.BTCUSDCP", -10., 10.),
+        ] {
+            let instrument = InstrumentId::from(venue);
+            let mut state = flat_state(DrawdownParams::new(500., 1500.));
+            state.mode = StrategyMode::ReducePosition;
+            let mut runtime = StrategyRuntime::new(state);
+            runtime.set_position_for_instrument(instrument.clone(), position);
+            runtime.add_actor(quoter("Quoter:q1", &instrument));
+            let mut manager = OrderManager::new("Strategy:test");
+            rest(&mut manager, &instrument, "Quoter:q1", Side::Buy, 10.);
+            let intents = collect(&mut runtime, &manager, &instrument);
+            match intents.as_slice() {
+                [
+                    OrderIntent::Cancel {
+                        side: Side::Buy, ..
+                    },
+                ] => assert_eq!(expected, 0.),
+                [
+                    OrderIntent::ModifyLimit {
+                        side: Side::Buy,
+                        quantity,
+                        ..
+                    },
+                ] => assert_eq!(*quantity, expected),
+                _ => panic!("{venue}: {intents:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_fill_does_not_cover_excess_sells() {
+        for venue in ["KURU2.MONUSDC", "HYPERLIQUID.BTCUSDCP"] {
+            let instrument = InstrumentId::from(venue);
+            let mut runtime = StrategyRuntime::new(
+                flat_state(DrawdownParams::new(500., 1500.)).with_max_short_position(10.),
+            );
+            runtime.set_position_for_instrument(instrument.clone(), -5.);
+            let mut manager = OrderManager::new("Strategy:test");
+            for id in ["Actor:a", "Actor:b"] {
+                runtime.add_actor(ActorSlot::new(
+                    Box::new(StaticIntentActor::new(id, vec![])),
+                    "Midpoint:fair",
+                    instrument.clone(),
+                    0.01,
+                ));
+            }
+            let live = rest(&mut manager, &instrument, "Actor:a", Side::Sell, 5.);
+            let filled = rest(&mut manager, &instrument, "Actor:b", Side::Sell, 5.);
+            manager
+                .apply_intents(
+                    [OrderIntent::Cancel {
+                        actor_id: ActorId::from("Actor:b"),
+                        instrument: instrument.clone(),
+                        side: Side::Sell,
+                    }],
+                    12,
+                )
+                .unwrap();
+            manager
+                .apply_order_event(OrderEvent::CancelRejected {
+                    timestamp: 13,
+                    internal_order_id: filled,
+                    reason: RejectReason::OrderAlreadyFilled,
+                    transaction_hash: None,
+                })
+                .unwrap();
+            assert_eq!(
+                collect(&mut runtime, &manager, &instrument),
+                vec![OrderIntent::CancelOrder {
+                    actor_id: ActorId::from("Actor:a"),
+                    instrument,
+                    internal_order_id: live
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn first_shared_modify_fits_at_short_limit() {
+        let instrument = InstrumentId::from("HYPERLIQUID.BTCUSDCP");
+        let mut runtime = StrategyRuntime::new(
+            flat_state(DrawdownParams::new(500., 1500.)).with_max_short_position(10.),
+        );
+        runtime.add_actor(quoter("Quoter:q1", &instrument));
+        let mut manager = OrderManager::new("Strategy:test");
+        rest(&mut manager, &instrument, "Quoter:q1", Side::Sell, 10.);
+        let intents = collect(&mut runtime, &manager, &instrument);
+        assert!(
+            intents.iter().any(|i| matches!(
+                i,
+                OrderIntent::ModifyLimit {
+                    side: Side::Sell,
+                    quantity: 10.,
+                    ..
+                }
+            )),
+            "{intents:?}"
+        );
+    }
+
+    #[test]
+    fn shared_reprice_leaves_capacity_for_sibling_bid() {
+        let instrument = InstrumentId::from("HYPERLIQUID.BTCUSDCP");
+        let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500., 1500.)));
+        runtime.add_actor(quoter("Quoter:q1", &instrument));
+        runtime.add_actor(quoter("Quoter:q2", &instrument));
+        let mut manager = OrderManager::new("Strategy:test");
+        let parent = rest(&mut manager, &instrument, "Quoter:q1", Side::Buy, 10.);
+        let req = manager
+            .apply_intents(
+                [OrderIntent::ModifyLimit {
+                    actor_id: ActorId::from("Quoter:q1"),
+                    instrument: instrument.clone(),
+                    side: Side::Buy,
+                    price: 91.,
+                    quantity: 10.,
+                }],
+                12,
+            )
+            .unwrap();
+        let child = req[0].internal_order_id().clone();
+        manager
+            .apply_order_event(OrderEvent::CancelAccepted {
+                timestamp: 13,
+                internal_order_id: parent,
+                transaction_hash: None,
+            })
+            .unwrap();
+        manager
+            .apply_order_event(OrderEvent::Accepted {
+                timestamp: 14,
+                internal_order_id: child,
+                venue_order_id: VenueOrderId::from("v2"),
+                transaction_hash: None,
+            })
+            .unwrap();
+        let intents = collect(&mut runtime, &manager, &instrument);
+        assert!(intents.iter().any(|i| matches!(
+            i,
+            OrderIntent::ModifyLimit {
+                side: Side::Buy,
+                quantity: 10.,
+                ..
+            }
+        )));
+        assert!(
+            intents.iter().any(|intent| matches!(
+                intent,
+                OrderIntent::SubmitLimit {
+                    actor_id,
+                    side: Side::Buy,
+                    quantity: 10.,
+                    ..
+                } if actor_id.as_str() == "Quoter:q2"
+            )),
+            "{intents:?}"
+        );
+    }
+}
