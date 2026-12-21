@@ -243,7 +243,7 @@ pub fn liquidity_for_base_quantity(
     if denom <= 0.0 {
         return Err("degenerate tick range".to_owned());
     }
-    let raw_base = base_quantity * 10_f64.powi(named_base_decimals as i32);
+    let raw_base = base_quantity * raw_price_scale(0, named_base_decimals);
     let liquidity_f = if inverted {
         raw_base / denom
     } else {
@@ -262,7 +262,7 @@ pub fn human_to_raw(quantity: f64, decimals: u32) -> Result<u128, String> {
     if !quantity.is_finite() || quantity <= 0.0 {
         return Err(format!("invalid quantity {quantity}"));
     }
-    let raw = (quantity * 10_f64.powi(decimals as i32)).round();
+    let raw = (quantity * raw_price_scale(0, decimals)).round();
     if !raw.is_finite() || raw < 1.0 || raw > u128::MAX as f64 {
         return Err(format!("raw quantity {raw} out of u128 range"));
     }
@@ -271,7 +271,7 @@ pub fn human_to_raw(quantity: f64, decimals: u32) -> Result<u128, String> {
 
 /// Convert raw integer token units (`u128`) to human quantity (`f64`).
 pub fn raw_to_human(raw: u128, decimals: u32) -> f64 {
-    raw as f64 / 10_f64.powi(decimals as i32)
+    raw as f64 / raw_price_scale(0, decimals)
 }
 
 fn biguint_from_f64(value: f64) -> Option<BigUint> {
@@ -415,6 +415,9 @@ mod tests {
     fn out_of_range_ticks_return_err_and_extreme_decimals_do_not_overflow() {
         assert!(liquidity_for_base_quantity(1.0, MIN_TICK - 1, 0, 18, false).is_err());
         assert!(liquidity_for_base_quantity(1.0, 0, MAX_TICK + 1, 18, false).is_err());
+        assert!(liquidity_for_base_quantity(10.0, 0, 1, u32::MAX, false).is_err());
+        assert!(human_to_raw(10.0, u32::MAX).is_err());
+        assert_eq!(raw_to_human(1, u32::MAX), 0.0);
         assert_eq!(raw_price_scale(u32::MAX, 0), 0.0);
         assert!(raw_price_scale(0, u32::MAX).is_infinite());
     }

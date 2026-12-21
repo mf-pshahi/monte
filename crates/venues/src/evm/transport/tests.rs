@@ -69,6 +69,7 @@ fn header_with_bloom(block: u64, logs_bloom: &str) -> Value {
         "hash": block_hash(block),
         "parentHash": block_hash(block - 1),
         "timestamp": "0x64",
+        "transactions": [],
         "logsBloom": logs_bloom,
     }})
 }
@@ -1296,6 +1297,7 @@ fn unanchored_head_reorg_does_not_evict_in_flight_send_or_skip_gas() {
         "hash": reorged_hash_11,
         "parentHash": block_hash(10),
         "timestamp": "0x65",
+        "transactions": [],
         "logsBloom": empty_bloom_hex(),
     }});
     let partial_log = json!({
@@ -1348,6 +1350,7 @@ fn unanchored_head_reorg_does_not_evict_in_flight_send_or_skip_gas() {
             "hash": block_hash(12),
             "parentHash": reorged_hash_11,
             "timestamp": "0x66",
+            "transactions": [],
             "logsBloom": empty_bloom_hex(),
         }})),
         ("eth_getLogs", json!({"result": []})),
@@ -1521,4 +1524,96 @@ fn stale_forked_executed_receipt_at_another_height_is_demoted_and_refetched() {
     assert_eq!(client.gas_spent().wei(), 300_000 * 100);
     assert_eq!(client.next_block, 12);
     server_2.join().unwrap();
+}
+
+#[test]
+fn reorged_revert_without_filtered_logs_is_refetched_before_advancing() {
+    let hash = format!("0x{:064x}", 0xabc);
+    let rpc_hash = format!("0x{:064X}", 0xabc);
+    let mut canonical = header(10);
+    canonical["result"]["transactions"] = json!([rpc_hash]);
+    let (url, server) = mock_rpc(vec![
+        ("eth_blockNumber", json!({"result":"0xb"})),
+        ("eth_getBlockByNumber", canonical.clone()),
+        ("eth_blockNumber", json!({"result":"0xb"})),
+        (
+            "eth_getTransactionReceipt",
+            json!({"result":executed(&rpc_hash,10,"0x0")}),
+        ),
+        ("eth_getBlockByNumber", canonical),
+        ("eth_getLogs", json!({"result":[]})),
+        ("eth_getBlockByNumber", header(11)),
+        ("eth_getLogs", json!({"result":[]})),
+    ]);
+    let mut client = client(url);
+    let mut stale = executed(&rpc_hash, 11, "0x1");
+    stale["blockHash"] = json!(block_hash(999));
+    client
+        .pending
+        .insert(hash.clone(), pending(9, SendState::Executed(stale)));
+
+    assert!(client.poll().unwrap().is_empty());
+    assert_eq!(client.next_block, 10);
+    assert!(matches!(
+        client.pending[&hash].state,
+        SendState::Unconfirmed
+    ));
+    assert_eq!(client.gas_spent().wei(), 0);
+    let receipts = client.poll().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(!receipts[0].success);
+    assert_eq!(receipts[0].transaction_hash, hash);
+    assert!(client.pending.is_empty());
+    assert_eq!(client.next_block, 11);
+    assert!(client.gas_spent().wei() > 0);
+    server.join().unwrap();
+}
+
+#[test]
+fn mixed_case_stale_receipt_at_same_height_is_demoted() {
+    let hash = format!("0x{:064x}", 0xabc);
+    let mut stale = executed(&format!("0x{:064X}", 0xabc), 10, "0x1");
+    stale["blockHash"] = json!(block_hash(999));
+    let (url, server) = mock_rpc(vec![
+        ("eth_blockNumber", json!({"result":"0xb"})),
+        ("eth_getBlockByNumber", header(10)),
+    ]);
+    let mut client = client(url);
+    client
+        .pending
+        .insert(hash.clone(), pending(9, SendState::Executed(stale)));
+    assert!(client.poll().unwrap().is_empty());
+    assert_eq!(client.next_block, 10);
+    assert!(matches!(
+        client.pending[&hash].state,
+        SendState::Unconfirmed
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn refetching_a_stale_receipt_cannot_bypass_pending_timeout() {
+    let hash = format!("0x{:064x}", 0xabc);
+    let mut canonical = header(10);
+    canonical["result"]["transactions"] = json!([hash]);
+    let (url, server) = mock_rpc(vec![
+        ("eth_blockNumber", json!({"result":"0xb"})),
+        (
+            "eth_getTransactionReceipt",
+            json!({"result":executed(&hash,11,"0x1")}),
+        ),
+        ("eth_getBlockByNumber", canonical),
+    ]);
+    let mut client = client(url);
+    let mut send = pending(9, SendState::Unconfirmed);
+    send.submitted -= client.config.pending_timeout + Duration::from_secs(1);
+    client.pending.insert(hash.clone(), send);
+    let err = client.poll().unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert_eq!(client.next_block, 10);
+    assert!(matches!(
+        client.pending[&hash].state,
+        SendState::Unconfirmed
+    ));
+    server.join().unwrap();
 }
