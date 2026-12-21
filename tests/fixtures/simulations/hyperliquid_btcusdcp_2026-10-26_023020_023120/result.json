@@ -9,11 +9,11 @@
       "min_position": -0.005,
       "num_cancel_attempts": 75,
       "num_cancel_rejects": 0,
-      "num_cancel_successes": 71,
+      "num_cancel_successes": 70,
       "num_fills": 12,
-      "num_submit_attempts": 92,
-      "num_submit_rejects": 9,
-      "num_submit_successes": 83,
+      "num_submit_attempts": 90,
+      "num_submit_rejects": 8,
+      "num_submit_successes": 82,
       "pass_volume": 0.01,
       "volume": 0.01
     }
