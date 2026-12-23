@@ -202,6 +202,12 @@ pub enum OrderIntent {
         instrument: InstrumentId,
         side: Side,
     },
+    /// Cancel every cancellable order for this Actor on one side.
+    CancelAllForSide {
+        actor_id: ActorId,
+        instrument: InstrumentId,
+        side: Side,
+    },
     CancelOrder {
         actor_id: ActorId,
         instrument: InstrumentId,
@@ -255,6 +261,25 @@ pub struct ActorOrderEvent {
 }
 
 pub trait Actor {
+    /// Does a blocked limit submit imply the current quote on this side is stale?
+    fn cancel_side_on_blocked_submit(&self) -> bool {
+        false
+    }
+
+    /// A conservative interval where a valid, single valuation in Normal
+    /// mode produces no intents for this position and these resting orders.
+    /// Only stateless Actors independent of the book in this interval opt in.
+    fn hold_range(
+        &self,
+        _fair: f64,
+        _position: f64,
+        _tick: f64,
+        _rules: OrderSizeRules,
+        _orders: &[RestingOrder],
+    ) -> Option<std::ops::RangeInclusive<f64>> {
+        None
+    }
+
     fn id(&self) -> &ActorId;
     fn on_signal_update(&self, ctx: &ActorContext) -> Vec<OrderIntent>;
     fn on_signal_valid_update(&self, ctx: &ActorContext) -> Vec<OrderIntent>;
@@ -537,6 +562,77 @@ mod tests {
         assert_eq!(allowed(&params, 0.1, Some(-0.3)), (true, false));
         // Both at their limits on opposite sides: neither side quotes.
         assert_eq!(allowed(&params, 0.4, Some(-0.3)), (false, false));
+    }
+
+    #[test]
+    fn hold_range_only_suppresses_empty_decisions() {
+        let mut checked = 0;
+        for maintain in [0.2, 0.4, 0.6, 0.8] {
+            for improve in [0.2, 0.4, 0.6, 0.8, 1.0] {
+                let quoter = Quoter::with_price_change_mode_prop_improve_and_post_only(
+                    sample_actor_params("quoter"),
+                    maintain,
+                    improve,
+                    QuoterPriceChangeMode::CancelAndSubmit,
+                    true,
+                );
+                for position in [-100_000.0, -500.0, 0.0, 500.0, 100_000.0] {
+                    let mut context = ctx(position, StrategyMode::Normal, true, Vec::new());
+                    let orders: Vec<_> = quoter
+                        .on_signal_update(&context)
+                        .into_iter()
+                        .filter_map(|intent| match intent {
+                            OrderIntent::SubmitLimit {
+                                side,
+                                price,
+                                quantity,
+                                ..
+                            } => Some(resting_order(side, price, quantity / 2.0)),
+                            _ => None,
+                        })
+                        .collect();
+                    let range = quoter
+                        .hold_range(
+                            100.0,
+                            position,
+                            context.tick_size,
+                            context.order_rules,
+                            &orders,
+                        )
+                        .unwrap();
+                    context.resting_orders = Cow::Owned(orders);
+                    for i in 0..=100 {
+                        let price =
+                            range.start() + (range.end() - range.start()) * i as f64 / 100.0;
+                        context.fair_value.value = SignalValue::Number(price);
+                        assert!(quoter.on_signal_update(&context).is_empty());
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 10_100);
+    }
+
+    #[test]
+    fn hold_range_excludes_pending_duplicate_and_untradable_quotes() {
+        let quoter = Quoter::new(sample_actor_params("quoter"), 0.5);
+        let mut orders = vec![
+            resting_order(Side::Buy, 99.98, 1000.0),
+            resting_order(Side::Sell, 100.02, 1000.0),
+        ];
+        let mut rules = OrderSizeRules::default();
+        let hold =
+            |rules, orders: &[RestingOrder]| quoter.hold_range(100.0, 0.0, 0.01, rules, orders);
+        assert!(hold(rules, &orders).unwrap().contains(&100.0));
+        rules.min_notional = 100_000.0;
+        assert!(hold(rules, &orders).is_none());
+        rules.min_notional = 0.0;
+        orders.push(orders[0].clone());
+        assert!(hold(rules, &orders).is_none());
+        orders.pop();
+        orders[1].status = ActorOrderStatus::PendingCancel;
+        assert!(hold(rules, &orders).is_none());
     }
 
     #[test]
@@ -1262,6 +1358,35 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn one_order_per_side_is_independent_of_ordering_and_respects_ack() {
+        let quoter = Quoter::with_price_change_mode(
+            sample_actor_params("Quoter:q1"),
+            0.5,
+            QuoterPriceChangeMode::CancelAndSubmit,
+        );
+        let mut bid = resting_order(Side::Buy, 99.50, 1000.0);
+        let ask = resting_order(Side::Sell, 100.02, 1000.0);
+        let evaluate = |orders| {
+            let mut context = ctx(0.0, StrategyMode::Normal, true, orders);
+            context.can_cancel_pending_submit = false;
+            quoter.on_signal_update(&context)
+        };
+        let expected = evaluate(vec![bid.clone(), ask.clone()]);
+        assert_eq!(expected.len(), 2);
+        assert!(matches!(
+            expected[0],
+            OrderIntent::Cancel {
+                side: Side::Buy,
+                ..
+            }
+        ));
+        assert_eq!(evaluate(vec![ask.clone(), bid.clone()]), expected);
+
+        bid.status = ActorOrderStatus::PendingSubmit;
+        assert!(evaluate(vec![ask, bid]).is_empty());
     }
 
     #[test]

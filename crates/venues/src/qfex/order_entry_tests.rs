@@ -38,8 +38,13 @@ struct FakeState {
     ws_connections: usize,
     /// If true, drop the next WS connection immediately after receiving an add_order
     drop_after_next_add: bool,
+    drop_after_next_cancel: bool,
+    delayed_cancel: Option<String>,
+    cancel_after_trade_response: bool,
     /// If set, auto-fill the order when `drop_after_next_add` fires (simulating missed fill across disconnect)
     fill_on_drop_qty: Option<(f64, f64)>,
+    /// Drop this many connections that ask for open orders
+    drop_order_queries: usize,
     /// If true, next modify_order returns CANNOT_MODIFY_ALO_WOULD_CROSS
     reject_next_modify_cross: bool,
     /// Counter for synthetic order IDs
@@ -223,6 +228,16 @@ impl FakeServer {
                                     }
                                 }
                                 "get_user_orders" => {
+                                    let drop_now = {
+                                        let mut g = st.lock().unwrap();
+                                        let left = g.drop_order_queries;
+                                        g.drop_order_queries = left.saturating_sub(1);
+                                        left > 0
+                                    };
+                                    if drop_now {
+                                        let _ = ws.close(None).await;
+                                        return;
+                                    }
                                     let sym_filter = val["params"]
                                         .get("symbol")
                                         .and_then(Value::as_str)
@@ -254,14 +269,24 @@ impl FakeServer {
                                         .await;
                                 }
                                 "get_user_trades" => {
+                                    // The active-order snapshot still included this order.
+                                    let cancelled = {
+                                        let mut g = st.lock().unwrap();
+                                        g.delayed_cancel.take().and_then(|id| g.active_orders.remove(&id))
+                                    };
                                     let trades = st.lock().unwrap().user_trades.clone();
-                                    let _ = ws
-                                        .send(Message::Text(
-                                            json!({ "user_trades_response": trades })
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
+                                    let mut frames = vec![json!({ "user_trades_response": trades })];
+                                    if let Some(mut order) = cancelled {
+                                        order["status"] = json!("CANCELLED");
+                                        frames.push(json!({ "order_response": order }));
+                                        if !st.lock().unwrap().cancel_after_trade_response {
+                                            frames.reverse();
+                                        }
+                                    }
+                                    for frame in frames {
+                                        ws.feed(Message::Text(frame.to_string().into())).await.unwrap();
+                                    }
+                                    ws.flush().await.unwrap();
                                 }
                                 "add_order" => {
                                     let p = &val["params"];
@@ -403,6 +428,11 @@ impl FakeServer {
                                     let id_type = p["cancel_order_id_type"].as_str().unwrap_or("order_id");
                                     let removed = {
                                         let mut g = st.lock().unwrap();
+                                        if g.drop_after_next_cancel {
+                                            g.drop_after_next_cancel = false;
+                                            g.delayed_cancel = Some(id.to_owned());
+                                            break;
+                                        }
                                         if id_type == "order_id" {
                                             g.active_orders.remove(id)
                                         } else {
@@ -663,6 +693,43 @@ fn submit_native_modify_reject_and_cancel_lifecycle() {
 }
 
 #[test]
+fn buffered_cancel_confirmation_precedes_inferred_rejection() {
+    check_cancel_confirmation(false);
+}
+
+#[test]
+fn cancel_confirmation_queued_after_trade_response_precedes_inferred_rejection() {
+    check_cancel_confirmation(true);
+}
+
+fn check_cancel_confirmation(cancel_after_trade_response: bool) {
+    let server = FakeServer::start(FakeState {
+        drop_after_next_cancel: true,
+        cancel_after_trade_response,
+        ..Default::default()
+    });
+    let (mut venue, _) =
+        connect_qfex_live_venue_with_limits(server.config(), RecoveryLimits::default()).unwrap();
+    venue.submit(submit_req("pending", Side::Buy, 200.0, 1.25, true)).unwrap();
+    let events = wait_for_events(&mut venue, 1, Duration::from_secs(3));
+    let OrderEvent::Accepted { venue_order_id, .. } = &events[0] else {
+        panic!("expected acceptance, got {events:?}");
+    };
+    venue.cancel(CancelOrderRequest {
+        timestamp: 2_000,
+        internal_order_id: InternalOrderId::from("pending"),
+        venue_order_id: Some(venue_order_id.clone()),
+        actor_id: ActorId::from("quoter"),
+        instrument: InstrumentId::from("QFEX.AAPLUSDP"),
+        side: Side::Buy,
+    }).unwrap();
+    let events = wait_for_events(&mut venue, 1, Duration::from_secs(5));
+    assert!(matches!(events.as_slice(), [OrderEvent::CancelAccepted { .. }]), "{events:?}");
+    assert!(server.state.lock().unwrap().ws_connections >= 2);
+    venue.check_health().unwrap();
+}
+
+#[test]
 fn reconnect_recovery_reconciles_missed_fill_and_position() {
     let mut initial = FakeState::default();
     initial.drop_after_next_add = true;
@@ -700,6 +767,32 @@ fn reconnect_recovery_reconciles_missed_fill_and_position() {
         "expected reconciled fill, got {evs:?}"
     );
     assert!(server.state.lock().unwrap().ws_connections >= 2);
+}
+
+#[test]
+fn reconnect_recovery_survives_losing_the_new_connection() {
+    let mut initial = FakeState::default();
+    initial.drop_after_next_add = true;
+    initial.fill_on_drop_qty = Some((200.0, 1.25));
+    let server = FakeServer::start(initial);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_secs(5),
+        poll: Duration::from_millis(50),
+    };
+    let (mut venue, _) = connect_qfex_live_venue_with_limits(server.config(), limits).unwrap();
+    server.state.lock().unwrap().drop_order_queries = 1;
+    venue
+        .submit(submit_req("ord-drop", Side::Buy, 200.0, 1.25, true))
+        .unwrap();
+
+    let evs = wait_for_events(&mut venue, 2, Duration::from_secs(5));
+    venue.check_health().unwrap();
+    assert!(
+        evs.iter().any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(server.state.lock().unwrap().ws_connections, 3);
 }
 
 #[test]
@@ -1290,6 +1383,21 @@ fn reconnect_modify_landed_and_partial_fill_without_cloid() {
     // settle_after_reconnect keeps o1_mod resting cleanly.
     let settle_evs = tracker.settle_after_reconnect(&active, 220);
     assert!(settle_evs.is_empty());
+
+    tracker.prepare_cancel(&CancelOrderRequest {
+        timestamp: 230,
+        internal_order_id: InternalOrderId::from("o1_mod"),
+        venue_order_id: Some(VenueOrderId::from("vid-2")),
+        actor_id: ActorId::from("quoter"),
+        instrument: InstrumentId::from("QFEX.AAPLUSDP"),
+        side: Side::Buy,
+    }, 230).unwrap();
+    assert!(tracker.settle_after_reconnect(&active, 240).is_empty());
+    let events = tracker.release_pending_cancels(240);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].event, OrderEvent::CancelRejected { internal_order_id, .. }
+        if internal_order_id.as_str() == "o1_mod"));
+    assert!(tracker.release_pending_cancels(250).is_empty());
 }
 
 #[test]
@@ -1320,9 +1428,14 @@ fn ioc_terminal_before_fill_partial_fill_status_sub_epsilon_pos_and_seeded_trade
 
     // IOC order receives IOC_PARTIALLY_FILLED (terminal) BEFORE fill_response;
     // the subsequent fill must NOT emit Accepted on the already-terminal order.
-    let w1 = tracker
-        .prepare_submit(&submit_req("ioc1", Side::Buy, 200.0, 2.0, false), 100)
-        .unwrap();
+    // The request is an IOC as `OrderManager` builds a strategy's.
+    let ioc = SubmitOrderRequest {
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        ..submit_req("ioc1", Side::Buy, 200.0, 2.0, false)
+    };
+    let w1 = tracker.prepare_submit(&ioc, 100).unwrap();
+    assert_eq!(w1["params"]["order_time_in_force"], "IOC");
     let c1 = w1["params"]["client_order_id"].as_str().unwrap().to_string();
     let exp_evs = tracker.on_order_response(
         &order_resp(

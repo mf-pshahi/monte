@@ -12,10 +12,14 @@ use std::collections::BTreeMap;
 /// whether the recording's clock quality suits their simulation.
 pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
     // Chain replay uses block or checkpoint time only as a replay clock.
-    // HelloTrade records receive time alone.
+    // HelloTrade has no venue clock. PENDLELOB uses block time only for
+    // trade pricing because the book has no corresponding clock.
     let source = SourceExchange::from_instrument(instrument);
     !source.is_onchain()
-        && source != SourceExchange::HelloTrade
+        && !matches!(
+            source,
+            SourceExchange::HelloTrade | SourceExchange::PendleLob
+        )
         && crate::OrderBookExchangeSimulator::simulates(instrument)
 }
 
@@ -58,26 +62,11 @@ pub fn venue_time_packets(
         let first_venue_ns = updates
             .iter()
             .find_map(|(_, update)| update.header.venue_timestamp_ns);
-        let mut floor: Option<Timestamp> = None;
+        let mut clock = VenueTimeClock::new(first_venue_ns);
         for (order, update) in updates {
-            let venue_ns = match (update.header.venue_timestamp_ns, floor, first_venue_ns) {
-                (Some(venue_ns), _, _) => venue_ns,
-                (None, _, _)
-                    if update.as_book_snapshot().is_some_and(|book| {
-                        update.header.source_exchange == SourceExchange::Kalshi
-                            || (book.bids.is_empty() && book.asks.is_empty())
-                    }) && !update.is_recorder_book_snapshot() =>
-                {
-                    update.timestamp()
-                }
-                (None, _, None) => update.timestamp(),
-                (None, Some(floor), Some(_)) => floor,
-                (None, None, Some(first)) => first.min(update.timestamp()),
-            };
-            let venue_ns = floor.map_or(venue_ns, |floor| venue_ns.max(floor));
-            floor = Some(venue_ns);
             let mut update = update.clone();
-            update.set_timestamp(venue_ns);
+            clock.restamp(&mut update);
+            let venue_ns = update.timestamp();
             stamped.push((venue_ns, order, update));
         }
     }
@@ -86,6 +75,47 @@ pub fn venue_time_packets(
         .into_iter()
         .map(|(_, _, update)| MarketDataPacket::single(update))
         .collect()
+}
+
+/// Venue-time stamping state for one instrument across all replay windows.
+pub struct VenueTimeClock {
+    first_venue_ns: Option<Timestamp>,
+    floor: Option<Timestamp>,
+}
+
+impl VenueTimeClock {
+    /// Pass the first venue timestamp in the run, or None for an untimed feed.
+    pub fn new(first_venue_ns: Option<Timestamp>) -> Self {
+        Self {
+            first_venue_ns,
+            floor: None,
+        }
+    }
+
+    /// Apply the same timestamp rules as [`venue_time_packets`] in replay order.
+    pub fn restamp(&mut self, update: &mut MarketDataUpdate) {
+        let venue_ns = match (
+            update.header.venue_timestamp_ns,
+            self.floor,
+            self.first_venue_ns,
+        ) {
+            (Some(venue_ns), _, _) => venue_ns,
+            (None, _, _)
+                if update.as_book_snapshot().is_some_and(|book| {
+                    update.header.source_exchange == SourceExchange::Kalshi
+                        || (book.bids.is_empty() && book.asks.is_empty())
+                }) && !update.is_recorder_book_snapshot() =>
+            {
+                update.timestamp()
+            }
+            (None, _, None) => update.timestamp(),
+            (None, Some(floor), Some(_)) => floor,
+            (None, None, Some(first)) => first.min(update.timestamp()),
+        };
+        let venue_ns = self.floor.map_or(venue_ns, |floor| venue_ns.max(floor));
+        self.floor = Some(venue_ns);
+        update.set_timestamp(venue_ns);
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +176,8 @@ mod tests {
             "SLIPSTREAM.99901.HYPEUSDC_100",
             "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
             "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+            "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
         ] {
             assert!(!supported(instrument), "{instrument}");
         }

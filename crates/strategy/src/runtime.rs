@@ -12,7 +12,7 @@ use monte_config::{
 };
 use monte_core::{ActorId, BookEvent, InstrumentId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
-use monte_signals::{SignalNotification, SignalSnapshot};
+use monte_signals::{SignalNotification, SignalSnapshot, SignalUpdate};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +42,12 @@ pub struct ActorSlot {
 }
 
 impl ActorSlot {
+    fn sync_orders(&mut self, manager: &OrderManager) {
+        let actor = self.actor.id();
+        manager.resting_orders_into(actor, &self.instrument, &mut self.resting_orders);
+        self.in_flight_ioc = manager.in_flight_ioc_for(actor, &self.instrument);
+    }
+
     pub fn new(
         actor: Box<dyn Actor>,
         valuation: impl Into<SignalId>,
@@ -187,6 +193,7 @@ impl GlobalPositionProjector {
 pub struct StrategyRuntime {
     pub state: StrategyState,
     actors: Vec<ActorSlot>,
+    quote_hold: Option<(f64, std::ops::RangeInclusive<f64>)>,
     positions_by_instrument: BTreeMap<InstrumentId, f64>,
     starting_positions_by_instrument: BTreeMap<InstrumentId, f64>,
     global_position_projectors: BTreeMap<String, GlobalPositionProjector>,
@@ -344,6 +351,7 @@ impl StrategyRuntime {
         Self {
             state,
             actors: Vec::new(),
+            quote_hold: None,
             positions_by_instrument: BTreeMap::new(),
             starting_positions_by_instrument: BTreeMap::new(),
             global_position_projectors: BTreeMap::new(),
@@ -395,6 +403,7 @@ impl StrategyRuntime {
     }
 
     pub fn add_actor(&mut self, actor: ActorSlot) {
+        self.quote_hold = None;
         self.actors.push(actor);
     }
 
@@ -403,6 +412,7 @@ impl StrategyRuntime {
     }
 
     pub(crate) fn actors_mut(&mut self) -> &mut [ActorSlot] {
+        self.quote_hold = None;
         &mut self.actors
     }
 
@@ -479,13 +489,79 @@ impl StrategyRuntime {
             .find(|slot| slot.actor.id() == actor_id && &slot.instrument == instrument)
     }
 
+    pub(crate) fn cached_hold_range(&self) -> Option<&std::ops::RangeInclusive<f64>> {
+        let (position, range) = self.quote_hold.as_ref()?;
+        let [slot] = self.actors.as_slice() else {
+            return None;
+        };
+        (*position == self.position_for_instrument(&slot.instrument)).then_some(range)
+    }
+
+    pub(crate) fn holds_quotes(
+        &mut self,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+    ) -> bool {
+        let [slot] = self.actors.as_slice() else {
+            return false;
+        };
+        if self.state.mode != StrategyMode::Normal
+            || slot.bid_valuation.is_some()
+            || slot.ask_valuation.is_some()
+            || slot.global_position_projector.is_some()
+        {
+            return false;
+        }
+        let Some(fair) = fair_values
+            .get(&slot.valuation)
+            .filter(|snapshot| snapshot.is_valid)
+            .and_then(|snapshot| snapshot.value.as_f64())
+        else {
+            return false;
+        };
+        let position = self.position_for_instrument(&slot.instrument);
+        if let Some((prior, range)) = &self.quote_hold
+            && position == *prior
+            && range.contains(&fair)
+        {
+            return true;
+        }
+        self.quote_hold = slot
+            .actor
+            .hold_range(
+                fair,
+                position,
+                slot.tick_size,
+                slot.order_rules,
+                &slot.resting_orders,
+            )
+            .map(|range| (position, range));
+        self.quote_hold.is_some()
+    }
+
     pub fn sync_resting_orders(&mut self, order_manager: &OrderManager) {
+        self.quote_hold = None;
         for slot in &mut self.actors {
-            slot.resting_orders =
-                order_manager.resting_orders_for(slot.actor.id(), &slot.instrument);
-            slot.in_flight_ioc = order_manager.in_flight_ioc_for(slot.actor.id(), &slot.instrument);
+            slot.sync_orders(order_manager);
         }
         self.sync_own_venue_book_orders(order_manager);
+    }
+
+    pub(crate) fn sync_resting_orders_for(
+        &mut self,
+        order_manager: &OrderManager,
+        actor: &ActorId,
+        instrument: &InstrumentId,
+        refresh_book: bool,
+    ) {
+        self.quote_hold = None;
+        for slot in &mut self.actors {
+            if slot.actor.id() == actor && &slot.instrument == instrument {
+                slot.sync_orders(order_manager);
+            }
+        }
+        if self.feeds_show_own_orders {
+            self.sync_own_venue_book_for(order_manager, instrument, refresh_book);
+        }
     }
 
     #[cfg(test)]
@@ -526,7 +602,23 @@ impl StrategyRuntime {
             signal_notifications,
             force_all,
             &[],
+            None,
         )
+    }
+
+    /// The live cycle already checks whether any valuation changed. For a
+    /// single valuation, keep both flags from that pass for the callbacks.
+    pub(crate) fn single_valuation_update(
+        &self,
+        notifications: &[SignalNotification],
+    ) -> Option<SignalUpdate> {
+        let [slot] = self.actors.as_slice() else {
+            return None;
+        };
+        if slot.bid_valuation.is_some() || slot.ask_valuation.is_some() {
+            return None;
+        }
+        Some(valuation_update(notifications, &slot.valuation))
     }
 
     pub(crate) fn collect_actor_intents_from_updates_and_books(
@@ -535,23 +627,21 @@ impl StrategyRuntime {
         books: &BTreeMap<InstrumentId, BookEvent>,
         signal_notifications: &[SignalNotification],
         force_all: bool,
-        first_books: &[InstrumentId],
+        book_wakeups: &[InstrumentId],
+        single_update: Option<SignalUpdate>,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
 
         self.collect_actor_intents_phase(
             books,
-            &mut projected_sell_quantities,
             &mut intents,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx| {
-                let mut intents = Vec::new();
-                let validity_changed =
-                    signal_validity_changed_for(signal_notifications, &slot.valuation);
+                let update = single_update
+                    .unwrap_or_else(|| valuation_update(signal_notifications, &slot.valuation));
                 let value_or_side_changed = force_all
-                    || first_books.contains(&slot.instrument)
-                    || signal_value_dirty_for(signal_notifications, &slot.valuation)
+                    || book_wakeups.contains(&slot.instrument)
+                    || update.value_dirty
                     || slot
                         .side_valuations()
                         .any(|signal_id| signal_changed_for(signal_notifications, signal_id));
@@ -560,13 +650,17 @@ impl StrategyRuntime {
                 // handled there too. When the main valuation transitions
                 // `invalid -> valid` without changing value, wake the Actor
                 // via `on_signal_update` so it resumes quoting or trading.
-                if value_or_side_changed || (validity_changed && ctx.fair_value.is_valid) {
-                    intents.extend(slot.actor.on_signal_update(ctx));
+                if value_or_side_changed || (update.validity_changed && ctx.fair_value.is_valid) {
+                    let mut intents = slot.actor.on_signal_update(ctx);
+                    if update.validity_changed {
+                        intents.extend(slot.actor.on_signal_valid_update(ctx));
+                    }
+                    intents
+                } else if update.validity_changed {
+                    slot.actor.on_signal_valid_update(ctx)
+                } else {
+                    Vec::new()
                 }
-                if validity_changed {
-                    intents.extend(slot.actor.on_signal_valid_update(ctx));
-                }
-                intents
             },
         );
 
@@ -598,12 +692,10 @@ impl StrategyRuntime {
             return Vec::new();
         }
 
-        let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
 
         self.collect_actor_intents_phase(
             books,
-            &mut projected_sell_quantities,
             &mut intents,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx| {
@@ -641,7 +733,6 @@ impl StrategyRuntime {
         events: &[ActorOrderEvent],
         mode_changed: bool,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
         let evaluate_all = mode_changed
             || events
@@ -651,7 +742,6 @@ impl StrategyRuntime {
 
         self.collect_actor_intents_phase(
             books,
-            &mut projected_sell_quantities,
             &mut intents,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx| {
@@ -700,16 +790,9 @@ impl StrategyRuntime {
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
         actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
 
-        self.collect_actor_intents_phase(
-            books,
-            &mut projected_sell_quantities,
-            &mut intents,
-            snapshot_for,
-            actor_intents,
-        );
+        self.collect_actor_intents_phase(books, &mut intents, snapshot_for, actor_intents);
 
         intents
     }
@@ -717,11 +800,11 @@ impl StrategyRuntime {
     fn collect_actor_intents_phase(
         &self,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        projected_sell_quantities: &mut BTreeMap<InstrumentId, f64>,
         intents: &mut Vec<OrderIntent>,
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
         mut actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
     ) {
+        let mut projected_sell_quantities = None;
         // In cancel-only modes, still evaluate Actors when the book is empty or
         // the valuation has no snapshot, so Quoters can cancel resting orders
         // (for example, orders accepted before public book depth arrives).
@@ -771,22 +854,26 @@ impl StrategyRuntime {
                 submits_muted: self
                     .submit_muted_venues
                     .contains(crate::rate_limit_backoff::venue_of(&slot.instrument)),
-                side_submits_muted: self
-                    .submit_muted_sides
-                    .get(&(slot.actor.id().clone(), slot.instrument.clone()))
-                    .copied()
-                    .unwrap_or([false, false]),
+                side_submits_muted: if self.submit_muted_sides.is_empty() {
+                    [false, false]
+                } else {
+                    self.submit_muted_sides
+                        .get(&(slot.actor.id().clone(), slot.instrument.clone()))
+                        .copied()
+                        .unwrap_or([false, false])
+                },
             };
 
-            for intent in actor_intents(slot, &ctx) {
-                let Some(intent) = self.gate_intent(intent, Some(&ctx.book)) else {
-                    continue;
-                };
-                if let Some(intent) =
-                    self.gate_short_capacity(intent, slot, projected_sell_quantities)
-                {
-                    intents.push(intent);
-                }
+            let gated = actor_intents(slot, &ctx).into_iter().filter_map(|intent| {
+                let intent = self.gate_intent(intent, Some(&ctx.book))?;
+                self.gate_short_capacity(intent, slot, &mut projected_sell_quantities)
+            });
+            // Collecting an owning iterator lets Vec reuse the Actor's buffer.
+            // Subsequent Actors append in order, sharing the same reservations.
+            if intents.capacity() == 0 {
+                *intents = gated.collect();
+            } else {
+                intents.extend(gated);
             }
         }
     }
@@ -821,6 +908,7 @@ impl StrategyRuntime {
             | StrategyMode::ReducePositionOutsideTradingHours
             | StrategyMode::Stopped => match intent {
                 OrderIntent::Cancel { .. }
+                | OrderIntent::CancelAllForSide { .. }
                 | OrderIntent::CancelOrder { .. }
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
                 OrderIntent::SubmitLimit { .. }
@@ -850,6 +938,7 @@ impl StrategyRuntime {
                     }
                 }
                 OrderIntent::Cancel { .. }
+                | OrderIntent::CancelAllForSide { .. }
                 | OrderIntent::CancelOrder { .. }
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
             },
@@ -857,11 +946,55 @@ impl StrategyRuntime {
         crate::price_collar::gate_price_collar(self, intent, book)
     }
 
+    /// A blocked replacement never gets the acknowledgement that would
+    /// normally trigger cancellation of the old quote.
+    pub(crate) fn cancel_blocked_replacement(&self, intent: OrderIntent) -> Option<OrderIntent> {
+        match intent {
+            OrderIntent::SubmitLimit {
+                actor_id,
+                instrument,
+                side,
+                ..
+            } => {
+                let slot = self.actor_slot(&actor_id, &instrument)?;
+                let cancelable = slot.actor.cancel_side_on_blocked_submit()
+                    && slot.resting_orders.iter().any(|order| {
+                        order.side == side
+                            && match order.status {
+                                monte_actors::ActorOrderStatus::Resting => true,
+                                monte_actors::ActorOrderStatus::PendingSubmit => {
+                                    slot.can_cancel_pending_submit
+                                }
+                                _ => false,
+                            }
+                    });
+                // A rejected cancel can leave both the old quote and its
+                // replacement resting even for a single-level Quoter.
+                cancelable.then_some(OrderIntent::CancelAllForSide {
+                    actor_id,
+                    instrument,
+                    side,
+                })
+            }
+            OrderIntent::ModifyLimit {
+                actor_id,
+                instrument,
+                side,
+                ..
+            } => Some(OrderIntent::Cancel {
+                actor_id,
+                instrument,
+                side,
+            }),
+            _ => None,
+        }
+    }
+
     fn gate_short_capacity(
         &self,
         intent: OrderIntent,
         slot: &ActorSlot,
-        projected_sell_quantities: &mut BTreeMap<InstrumentId, f64>,
+        projected_sell_quantities: &mut Option<BTreeMap<InstrumentId, f64>>,
     ) -> Option<OrderIntent> {
         let Some(max_short_position) = self.state.max_short_position else {
             return Some(intent);
@@ -889,25 +1022,16 @@ impl StrategyRuntime {
             _ => return Some(intent),
         };
 
+        // Only the first capacity-checked sell needs the working-order scan.
+        // Later Actors must see earlier reservations from this same phase.
         let projected_sell_quantity = projected_sell_quantities
+            .get_or_insert_with(|| self.working_sell_quantities())
             .entry(slot.instrument.clone())
             .or_insert(0.0);
         let next_projected_sell_quantity = *projected_sell_quantity + sell_quantity;
         let position = self.position_for_instrument(&slot.instrument);
         if short_exposure(position, next_projected_sell_quantity) > max_short_position {
-            return match intent {
-                OrderIntent::ModifyLimit {
-                    actor_id,
-                    instrument,
-                    side,
-                    ..
-                } => Some(OrderIntent::Cancel {
-                    actor_id,
-                    instrument,
-                    side,
-                }),
-                _ => None,
-            };
+            return self.cancel_blocked_replacement(intent);
         }
 
         *projected_sell_quantity = next_projected_sell_quantity;
@@ -932,6 +1056,10 @@ fn working_sell_quantity_of(orders: &[RestingOrder]) -> f64 {
     if sells().any(|order| order.modify_group.is_some()) {
         // Several versions can be open locally even after their common
         // parent has left. Independent quotes must still count separately.
+        #[expect(
+            clippy::mutable_key_type,
+            reason = "Only the immutable ID’s text rendering is cached"
+        )]
         let mut groups = BTreeMap::new();
         let mut pending = 0.0;
         for order in sells() {
@@ -1488,22 +1616,19 @@ fn quoter_levels(
     Ok((num_levels, level_spacing))
 }
 
-fn signal_value_dirty_for(
-    signal_notifications: &[SignalNotification],
-    signal_id: &SignalId,
-) -> bool {
-    signal_notifications
-        .iter()
-        .any(|notification| notification.update.value_dirty && notification.id == *signal_id)
-}
-
-fn signal_validity_changed_for(
-    signal_notifications: &[SignalNotification],
-    signal_id: &SignalId,
-) -> bool {
-    signal_notifications
-        .iter()
-        .any(|notification| notification.update.validity_changed && notification.id == *signal_id)
+fn valuation_update(notifications: &[SignalNotification], id: &SignalId) -> SignalUpdate {
+    // A packet can update the same signal more than once, including a
+    // validity transition separate from a value update.
+    let mut update = SignalUpdate::none();
+    for notification in notifications {
+        if notification.id == *id {
+            update.combine(notification.update);
+            if update.value_dirty && update.validity_changed {
+                break;
+            }
+        }
+    }
+    update
 }
 
 fn signal_changed_for(signal_notifications: &[SignalNotification], signal_id: &SignalId) -> bool {

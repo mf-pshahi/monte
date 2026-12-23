@@ -33,6 +33,11 @@ target/
 contracts/out/
 contracts/cache/
 
+# Nix build outputs and direnv cache
+result
+result-*
+.direnv/
+
 # Database files
 *.db
 *.session

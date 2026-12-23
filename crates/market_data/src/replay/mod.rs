@@ -5,6 +5,7 @@
 //! so exchange parsing and book reconstruction stay consistent.
 
 mod atlas;
+mod avro_layout;
 pub(crate) mod based;
 mod binance;
 pub(crate) mod binance_book;
@@ -40,11 +41,15 @@ pub(crate) mod recorded_markets;
 pub(crate) mod segments;
 mod size_rules;
 mod tardis;
+mod tardis_prefetch;
 mod travix;
 mod upbit;
 
 #[cfg(feature = "profiling")]
 pub(crate) use profile::{HistoricalReplayProfile, record_replay_avro_read, replay_profile_start};
+
+#[cfg(test)]
+pub(crate) use databento::{check_databento_events, check_databento_snapshots};
 
 /// For the Binance recorder's replay-seeding test.
 #[cfg(test)]
@@ -59,6 +64,7 @@ pub(crate) use bybit::load_test_packets as load_bybit_test_packets;
 #[cfg(test)]
 pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 
+pub use tardis_prefetch::tardis_prefetch_coverage;
 pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
 pub use size_rules::{
     RecordedSizeRules, recorded_base_asset, recorded_kraken_futures_definition,
@@ -248,6 +254,27 @@ impl Iterator for HistoricalReplayPacketStream {
 /// to keep loading off the consumer's path while it works on the current
 /// window, so memory stays a few windows per feed.
 const WINDOWS_READ_AHEAD: usize = 2;
+
+// A backwards step cannot overtake the packet ahead of it in file order.
+// Once that packet wins the head-to-head merge, every following packet at
+// or below its timestamp wins too. Include even packets filtered out after
+// the merge. The caller compares window indices before these keys.
+fn feed_merge_keys(
+    packets: Vec<MarketDataPacket>,
+    first: bool,
+    start: Timestamp,
+    end: Timestamp,
+) -> Vec<(Timestamp, MarketDataPacket)> {
+    let mut latest = Timestamp::MIN;
+    packets
+        .into_iter()
+        .filter_map(|packet| {
+            let timestamp = packet.timestamp();
+            latest = latest.max(timestamp);
+            ((first || timestamp >= start) && timestamp < end).then_some((latest, packet))
+        })
+        .collect()
+}
 
 /// The windows a continuous replay reads, in order: `chunk_ns` long from
 /// `init_ns`, the last one cut at `end_ns`.
@@ -1155,6 +1182,24 @@ impl HistoricalReplayRun {
         )
     }
 
+    /// Stream one feed independently, retaining each packet's position in
+    /// the receive-time merge. For equal keys the configured feed order wins.
+    /// End coverage is checked by the reader on the final window.
+    pub fn load_continuous_feed_windows(
+        &self,
+        chunk_ns: Timestamp,
+    ) -> Result<impl Iterator<Item = Result<Vec<(Timestamp, MarketDataPacket)>>> + use<>> {
+        if self.instruments.len() != 1 || chunk_ns == 0 {
+            bail!("feed windows require one instrument and a positive chunk_ns");
+        }
+        let readers = WindowReaders::spawn(self, chunk_ns)?;
+        let windows = replay_windows(self.init_ns, self.end_ns, chunk_ns);
+        Ok(windows.enumerate().map(move |(index, (start, end))| {
+            let load = readers.next_window()?.pop().expect("one feed");
+            Ok(feed_merge_keys(load.packets, index == 0, start, end))
+        }))
+    }
+
     /// Read bounded windows while preserving each feed's parser and book state,
     /// so later windows never reapply bootstrap snapshots.
     pub fn load_continuous_packet_stream(
@@ -1617,6 +1662,40 @@ mod tests {
         );
         assert_eq!(replay_incremental_start_ns(seed, 5), 0);
         assert_eq!(replay_incremental_start_ns(None, 123), 123);
+    }
+
+    #[test]
+    fn independent_feed_keys_reproduce_the_filtered_packet_merge() {
+        let feed = |instrument: &str, times: &[Timestamp]| {
+            times
+                .iter()
+                .map(|&time| {
+                    MarketDataPacket::trade_update(
+                        InstrumentId::from(instrument),
+                        TradeUpdate::new(time, Side::Buy, 100.0, 1.0),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let feeds = vec![
+            feed("EX.A", &[30, 20, 40, 80, 25]),
+            feed("EX.B", &[20, 30, 15, 45]),
+            feed("EX.C", &[10, 40, 35]),
+        ];
+        let expected: Vec<_> = HistoricalReplayPacketStream::new(feeds.clone())
+            .filter(|p| (15..50).contains(&p.timestamp()))
+            .collect();
+        let mut keyed = Vec::new();
+        for (i, packets) in feeds.into_iter().enumerate() {
+            for (key, packet) in feed_merge_keys(packets, false, 15, 50) {
+                keyed.push(((key, i), packet));
+            }
+        }
+        keyed.sort_by_key(|(key, _)| *key);
+        assert_eq!(
+            keyed.into_iter().map(|(_, p)| p).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]

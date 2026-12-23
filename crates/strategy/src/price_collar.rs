@@ -5,6 +5,14 @@ use monte_execution::{OrderManager, OrderManagerError, OrderRequest};
 use monte_signals::OwnRestingOrders;
 use std::collections::BTreeMap;
 
+fn own_orders_for(manager: &OrderManager, instrument: &InstrumentId) -> OwnRestingOrders {
+    OwnRestingOrders::from_orders(
+        manager
+            .orders_on_venue_book(instrument)
+            .map(|order| (order.side, order.price, order.remaining_quantity)),
+    )
+}
+
 impl StrategyRuntime {
     pub fn with_max_order_price_deviation_bps(
         mut self,
@@ -37,15 +45,29 @@ impl StrategyRuntime {
         for slot in self.actors() {
             by_instrument
                 .entry(slot.instrument.clone())
-                .or_insert_with(|| {
-                    OwnRestingOrders::from_orders(
-                        order_manager
-                            .orders_on_venue_book(&slot.instrument)
-                            .map(|order| (order.side, order.price, order.remaining_quantity)),
-                    )
-                });
+                .or_insert_with(|| own_orders_for(order_manager, &slot.instrument));
         }
         self.own_venue_book_orders = Some(by_instrument);
+    }
+
+    pub(crate) fn sync_own_venue_book_for(
+        &mut self,
+        manager: &OrderManager,
+        instrument: &InstrumentId,
+        refresh_book: bool,
+    ) {
+        let Some(orders) = self
+            .own_venue_book_orders
+            .as_mut()
+            .and_then(|cache| cache.get_mut(instrument))
+        else {
+            self.sync_own_venue_book_orders(manager);
+            return;
+        };
+        if refresh_book {
+            // The book includes every actor trading this instrument.
+            *orders = own_orders_for(manager, instrument);
+        }
     }
 
     /// Reference price for `instrument` from its own book, excluding this
@@ -86,11 +108,13 @@ impl StrategyRuntime {
 impl StrategyEngine {
     pub(crate) fn apply_intents_with_books(
         &mut self,
-        order_intents: Vec<OrderIntent>,
+        order_intents: &[OrderIntent],
         timestamp: Timestamp,
         books: &BTreeMap<InstrumentId, BookEvent>,
-    ) -> Result<Vec<OrderRequest>, OrderManagerError> {
-        let mut order_requests = self.apply_order_intents(order_intents, timestamp)?;
+    ) -> Result<monte_execution::OrderRequests, OrderManagerError> {
+        let mut intents = std::mem::take(&mut self.intent_scratch);
+        intents.extend_from_slice(order_intents);
+        let mut order_requests = self.apply_order_intents(intents, timestamp)?;
         annotate_reference_prices(&self.strategy, &mut order_requests, books);
         Ok(order_requests)
     }
@@ -114,6 +138,7 @@ pub(crate) fn gate_price_collar(
             ..
         } => (instrument, *limit_price),
         OrderIntent::Cancel { .. }
+        | OrderIntent::CancelAllForSide { .. }
         | OrderIntent::CancelOrder { .. }
         | OrderIntent::CancelAllForActor { .. } => return Some(intent),
     };
@@ -136,19 +161,7 @@ pub(crate) fn gate_price_collar(
     if allowed {
         Some(intent)
     } else {
-        match intent {
-            OrderIntent::ModifyLimit {
-                actor_id,
-                instrument,
-                side,
-                ..
-            } => Some(OrderIntent::Cancel {
-                actor_id,
-                instrument,
-                side,
-            }),
-            _ => None,
-        }
+        runtime.cancel_blocked_replacement(intent)
     }
 }
 

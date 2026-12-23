@@ -18,6 +18,7 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 | **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
+- Block and RPI prints reach trade signals in live trading and replay. They leave visible depth and simulated queues unchanged. Prints without either flag retain normal book impact.
 - **No Retail Price Improvement (RPI) orders:** none of the recorded depths include `orderbook.rpi` (and SBE `ob.rpi.1.sbe` drops its RPI fields, recording only normal bid/ask liquidity). RPI accounts for up to half the best-level size on BTC/ETH spot and most of it on MON, but fills only against retail orders from Bybit's own interface and cannot be taken by API orders.
 - **Pre-2026-10-29 recordings used `orderbook.50` alone with no minute images:** replay outside 15 minutes of a subscribe builds its book from level updates (`LEVEL_UPDATES_TO_SEED`) rather than seeding from a full image.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
@@ -102,7 +103,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
     "name": "bybit-perp",
     "binary": "bybit_recorder",
     "extra_env": {
-      "BYBIT_CATEGORY": "linear"
+      "BYBIT_CATEGORY": "perp"
     },
     "instruments": [
       { "category": "linear", "symbol": "MONUSDT" },
@@ -127,7 +128,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
 
   | Variable | Default | Notes |
   | --- | --- | --- |
-  | `BYBIT_CATEGORY` | *(none)* | `spot` or `linear`; required per production unit |
+  | `BYBIT_CATEGORY` | *(none)* | `spot` or `perp`; required per production unit |
   | `BYBIT_ORDERBOOK_DEPTHS` | `1,50,200,1000` | Comma-separated depths to merge (`1`, `50`, `200`, `1000`); see `crates/market_data/src/bybit/merged_book.rs` |
   | `BYBIT_SPOT_WS_URL` | `wss://stream.bybit.com/v5/public/spot` | Spot WebSocket URL (used for deep lane, and fast lane when SBE is unset) |
   | `BYBIT_LINEAR_WS_URL` | `wss://stream.bybit.com/v5/public/linear` | Linear perpetual WebSocket URL (`BYBIT_PERP_WS_URL` alias) |

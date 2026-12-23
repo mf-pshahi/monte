@@ -1,3 +1,4 @@
+use crate::ValuationBatch;
 use crate::feed_indices::FeedIndices;
 #[cfg(feature = "profiling")]
 use crate::profile::{StrategyEngineProfile, profile_start, record_profile_counter};
@@ -24,13 +25,175 @@ use monte_signals::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+/// Feed checks shared by a batch for one immutable market snapshot.
+/// A false flag leaves each case to check its own required and optional feeds.
+#[derive(Clone, Copy)]
+pub struct SharedFeeds<'a> {
+    data: &'a MarketDataEngine,
+    all_valid: bool,
+    actor_valuation_changed: Option<bool>,
+    marks: Option<&'a BTreeMap<InstrumentId, f64>>,
+    cached_metrics: Option<&'a StrategyMetrics>,
+}
+
+impl<'a> SharedFeeds<'a> {
+    pub fn shared_valuation_changed(&self) -> bool {
+        self.all_valid && self.actor_valuation_changed == Some(true)
+    }
+
+    /// The batch has no valuation wakeup and no invalid or crossed feed.
+    pub fn quiet_inputs(&self) -> bool {
+        self.all_valid && self.actor_valuation_changed == Some(false)
+    }
+
+    pub fn for_batch(data: &'a MarketDataEngine) -> Self {
+        let all_valid = data.feeds.indices().all(|i| data.feeds.is_valid_at(i));
+        Self {
+            data,
+            all_valid,
+            marks: None,
+            cached_metrics: None,
+            actor_valuation_changed: None,
+        }
+    }
+
+    /// Compute the batch wake-up check once. Only use for cycles with the
+    /// same notifications and Actor valuation IDs (including both sides).
+    /// Individual Actors still receive the original notifications.
+    pub fn with_actor_notifications(
+        mut self,
+        strategy: &StrategyRuntime,
+        notifications: &[SignalNotification],
+    ) -> Self {
+        self.actor_valuation_changed =
+            Some(strategy.actor_valuation_notifications_changed(notifications));
+        self
+    }
+
+    /// Reuse only this case's previous metrics for an unchanged shared mark.
+    /// The batch must still be eligible for quiet-cycle reuse: no intervening
+    /// orders, deadlines, mode changes, signal tail or accounting changes.
+    pub fn with_cached_metrics(mut self, metrics: Option<&'a StrategyMetrics>) -> Self {
+        self.cached_metrics = metrics;
+        self
+    }
+
+    /// Borrow marks already resolved for this snapshot. Only use for cases
+    /// with identical instrument-to-signal mappings. The caller retains the
+    /// marks for recording instead of receiving them in each cycle.
+    pub fn with_pnl_marks(mut self, marks: &'a BTreeMap<InstrumentId, f64>) -> Self {
+        self.marks = Some(marks);
+        self
+    }
+}
+
+impl<'a> From<&'a MarketDataEngine> for SharedFeeds<'a> {
+    fn from(data: &'a MarketDataEngine) -> Self {
+        Self {
+            data,
+            all_valid: false,
+            marks: None,
+            cached_metrics: None,
+            actor_valuation_changed: None,
+        }
+    }
+}
+
+impl<'a> From<&'a mut MarketDataEngine> for SharedFeeds<'a> {
+    fn from(data: &'a mut MarketDataEngine) -> Self {
+        Self::from(&*data)
+    }
+}
+
+/// Coalesce changes until the next actor evaluation. A mixed batch or
+/// rollback uses the same full refresh as startup.
+#[derive(Default)]
+pub(crate) enum RestingOrderSync {
+    #[default]
+    Clean,
+    Full,
+    One {
+        actor: ActorId,
+        instrument: InstrumentId,
+        refresh_book: bool,
+    },
+}
+
+impl RestingOrderSync {
+    fn mark(
+        &mut self,
+        runtime: &StrategyRuntime,
+        actor: &ActorId,
+        instrument: &InstrumentId,
+        refresh_book: bool,
+    ) {
+        // With one actor and no own-order book, tracking a key saves no work.
+        if !runtime.feeds_show_own_orders && runtime.actors().len() <= 1 {
+            *self = Self::Full;
+            return;
+        }
+        match self {
+            Self::Clean => {
+                *self = Self::One {
+                    actor: actor.clone(),
+                    instrument: instrument.clone(),
+                    refresh_book,
+                };
+            }
+            Self::One {
+                actor: prior,
+                instrument: market,
+                refresh_book: book,
+            } if prior == actor && market == instrument => *book |= refresh_book,
+            _ => *self = Self::Full,
+        }
+    }
+
+    fn mark_requests(&mut self, runtime: &StrategyRuntime, requests: &[OrderRequest]) {
+        // Submits are invisible until accepted. A pending cancel or modify
+        // preserves the parent's prior visibility, even for pipelined modifies.
+        for request in requests {
+            if matches!(self, Self::Full) {
+                break;
+            }
+            self.mark(runtime, request.actor_id(), request.instrument(), false);
+        }
+    }
+
+    fn sync(&mut self, runtime: &mut StrategyRuntime, manager: &OrderManager) {
+        match std::mem::take(self) {
+            Self::Clean => {}
+            Self::Full => runtime.sync_resting_orders(manager),
+            Self::One {
+                actor,
+                instrument,
+                refresh_book,
+            } => runtime.sync_resting_orders_for(manager, &actor, &instrument, refresh_book),
+        }
+    }
+}
+
+/// Decision inputs that can change between the packet and its signal tail.
+/// Actor configuration and order terms stay fixed until the next venue poll.
+pub(crate) struct ActionSnapshot {
+    actor: Option<usize>,
+    mode: StrategyMode,
+    position: f64,
+    fair: SignalSnapshot,
+    bbo: BboRecord,
+    trigger: ActionTriggerType,
+}
+
 pub struct StrategyEngine {
+    pub(crate) action_snapshots: Option<Vec<ActionSnapshot>>,
     pub market_data: MarketDataEngine,
     pub strategy: StrategyRuntime,
+    pub(crate) valuation_batch: ValuationBatch,
+    pub(crate) valuation_actor_count: usize,
     pub order_manager: OrderManager,
     pub prod_strategy_id: u64,
     pub pnl_mark_signals: BTreeMap<InstrumentId, SignalId>,
-    pub(crate) resting_orders_dirty: bool,
+    pub(crate) resting_order_sync: RestingOrderSync,
     /// Set while an unseeded feed holds the strategy back, so the cycle that
     /// releases it evaluates every Actor.
     pub(crate) held_for_unseeded_feeds: bool,
@@ -61,6 +224,8 @@ pub struct StrategyEngine {
     /// `take_order_minimum_notices`, which wants the last market data cycle's
     /// values and runs only after one (they are as old as that cycle).
     pub(crate) fair_values_scratch: BTreeMap<SignalId, SignalSnapshot>,
+    /// Working copy for filters. The cycle retains the original intents.
+    pub(crate) intent_scratch: Vec<OrderIntent>,
     /// The instruments a signal reads our own resting orders on, handed to
     /// the graph before each market data packet and clock tick. Empty unless
     /// the books show our orders (`RuntimeBuildOptions::feeds_show_own_orders`).
@@ -79,7 +244,7 @@ pub struct StrategyEngineCycle {
     pub metrics: Option<StrategyMetrics>,
     pub pnl_mark_values: Option<BTreeMap<InstrumentId, f64>>,
     pub order_intents: Vec<OrderIntent>,
-    pub order_requests: Vec<OrderRequest>,
+    pub order_requests: monte_execution::OrderRequests,
     pub action_records: Vec<ActionRecord>,
 }
 
@@ -90,7 +255,7 @@ pub struct StrategyEngineOrderEventCycle {
     pub metrics: Option<StrategyMetrics>,
     pub response_bbo: Option<BboRecord>,
     pub order_intents: Vec<OrderIntent>,
-    pub order_requests: Vec<OrderRequest>,
+    pub order_requests: monte_execution::OrderRequests,
     pub action_records: Vec<ActionRecord>,
     pub fill_record: Option<FillRecord>,
 }
@@ -102,21 +267,12 @@ pub(crate) struct OrderEventGroupFailure {
     pub cycles: Vec<StrategyEngineOrderEventCycle>,
 }
 
-impl From<OrderManagerError> for OrderEventGroupFailure {
-    fn from(error: OrderManagerError) -> Self {
-        Self {
-            error,
-            cycles: Vec::new(),
-        }
-    }
-}
-
 /// The order intents a cycle acted on, the requests they became, and their
 /// action records.
 #[derive(Default)]
 struct CycleActions {
     order_intents: Vec<OrderIntent>,
-    order_requests: Vec<OrderRequest>,
+    order_requests: monte_execution::OrderRequests,
     action_records: Vec<ActionRecord>,
 }
 
@@ -131,7 +287,7 @@ enum CycleNotifications<'a> {
 enum CycleBooks<'a> {
     Shared {
         books: &'a BTreeMap<InstrumentId, BookEvent>,
-        market_data: &'a MarketDataEngine,
+        feeds: SharedFeeds<'a>,
     },
     Deferred,
 }
@@ -236,7 +392,7 @@ impl StrategyEngine {
             order_manager: order_manager_from_options(options),
             prod_strategy_id: options.prod_strategy_id,
             pnl_mark_signals,
-            resting_orders_dirty: true,
+            resting_order_sync: RestingOrderSync::Full,
             held_for_unseeded_feeds: false,
             feed_indices,
             feeds_crossed,
@@ -246,7 +402,11 @@ impl StrategyEngine {
             cancel_recovery: Default::default(),
             rate_limit_backoff: RateLimitBackoff::default(),
             last_deadline_ns: None,
+            action_snapshots: None,
+            valuation_batch: Default::default(),
+            valuation_actor_count: 0,
             fair_values_scratch: BTreeMap::new(),
+            intent_scratch: Vec::new(),
             own_resting_order_instruments,
             own_resting_orders_dirty: true,
             submit_reject_policy: options.submit_reject_policy.clone().map(|config| {
@@ -259,6 +419,36 @@ impl StrategyEngine {
             #[cfg(feature = "profiling")]
             profile: StrategyEngineProfile::default(),
         })
+    }
+
+    /// Only for stable batch cycles with unchanged metrics. A normal hold
+    /// still synchronizes resting orders, retries cancels and prunes history.
+    pub fn batch_hold_range(&self) -> Option<(&std::ops::RangeInclusive<f64>, Option<Timestamp>)> {
+        if !matches!(self.resting_order_sync, RestingOrderSync::Clean)
+            || !self.cancel_recovery.is_empty()
+        {
+            return None;
+        }
+        Some((
+            self.strategy.cached_hold_range()?,
+            self.order_manager.next_unfilled_prune_ns(),
+        ))
+    }
+
+    /// Whether a repeated valid mark can leave this case idle between events.
+    pub fn stable_after_batch_cycle(&self) -> bool {
+        let state = &self.strategy.state;
+        state.mode == StrategyMode::Normal
+            && state.launch_fair_value_initialized
+            && state.trading_hours.is_none()
+            && self.feed_indices.books_initialized()
+            && !self.held_for_unseeded_feeds
+            && self.crossed_feeds.is_empty()
+            && self.rate_limit_backoff.is_idle()
+            && self
+                .submit_reject_policy
+                .as_ref()
+                .is_none_or(|policy| policy.next_deadline_ns().is_none())
     }
 
     /// Whether every feed in this strategy's config has been seeded by a
@@ -325,11 +515,26 @@ impl StrategyEngine {
         self.on_market_data_packet(MarketDataPacket::trade_update(instrument, update))
     }
 
+    fn capture_valuations(&mut self) {
+        let actors = self.strategy.actors();
+        if actors.len() != self.valuation_actor_count {
+            self.valuation_batch = ValuationBatch::new(
+                &self.market_data,
+                actors.iter().flat_map(ActorSlot::valuations),
+            );
+            self.valuation_actor_count = actors.len();
+        }
+        self.valuation_batch.capture(&self.market_data);
+    }
+
     pub fn on_market_data_packet(
         &mut self,
         packet: MarketDataPacket,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         let timestamp = self.market_data.cycle_timestamp(packet.timestamp());
+        self.feed_indices
+            .track_traded_books(&self.market_data, self.strategy.actors());
+        self.capture_valuations();
         let own_order_notifications = self.sync_own_resting_orders_for_packet(&packet);
         let signal_notifications = with_own_order_notifications(
             own_order_notifications,
@@ -358,7 +563,7 @@ impl StrategyEngine {
             metrics: None,
             pnl_mark_values: None,
             order_intents: Vec::new(),
-            order_requests: Vec::new(),
+            order_requests: Default::default(),
             action_records: Vec::new(),
         }
     }
@@ -371,6 +576,7 @@ impl StrategyEngine {
         intervals_ns: &[Timestamp],
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
+        self.capture_valuations();
         let own_order_notifications = self.sync_own_resting_orders();
         let signal_notifications = with_own_order_notifications(
             own_order_notifications,
@@ -419,7 +625,7 @@ impl StrategyEngine {
             metrics: None,
             pnl_mark_values: None,
             order_intents: Vec::new(),
-            order_requests: Vec::new(),
+            order_requests: Default::default(),
             action_records: Vec::new(),
         }
     }
@@ -447,6 +653,9 @@ impl StrategyEngine {
         } else {
             let timestamp = self.market_data.cycle_timestamp(packet.timestamp());
             let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
+            self.feed_indices
+                .track_traded_books(&self.market_data, self.strategy.actors());
+            self.capture_valuations();
             let own_order_notifications = self.sync_own_resting_orders_for_packet(&packet);
             let signal_notifications = with_own_order_notifications(
                 own_order_notifications,
@@ -466,14 +675,14 @@ impl StrategyEngine {
         }
     }
 
-    pub fn on_shared_market_data_cycle(
+    pub fn on_shared_market_data_cycle<'a>(
         &mut self,
         timestamp: Timestamp,
         start_ns: Timestamp,
         signal_notifications: &[SignalNotification],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        shared_market_data: &MarketDataEngine,
+        shared_market_data: impl Into<SharedFeeds<'a>>,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         if timestamp < start_ns {
             return Ok(StrategyEngineCycle {
@@ -482,14 +691,16 @@ impl StrategyEngine {
                 metrics: None,
                 pnl_mark_values: None,
                 order_intents: Vec::new(),
-                order_requests: Vec::new(),
+                order_requests: Default::default(),
                 action_records: Vec::new(),
             });
         }
 
         let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
-        self.index_feeds_in(shared_market_data);
-        let feeds_valid = self.feeds_valid_with(shared_market_data);
+        let feeds = shared_market_data.into();
+        self.index_feeds_in(feeds.data);
+        let feeds_valid = (feeds.all_valid && self.feed_indices.shared_complete)
+            || self.feeds_valid_with(feeds.data);
         let with_empty = self.with_empty_books(books);
         let books = &*with_empty;
         self.collect_cycle_from(
@@ -498,22 +709,19 @@ impl StrategyEngine {
             force_actor_evaluation,
             ActionTriggerType::MarketData,
             fair_values,
-            CycleBooks::Shared {
-                books,
-                market_data: shared_market_data,
-            },
+            CycleBooks::Shared { books, feeds },
             feeds_valid,
         )
     }
 
-    pub fn on_shared_time_clock_cycle(
+    pub fn on_shared_time_clock_cycle<'a>(
         &mut self,
         timestamp: Timestamp,
         start_ns: Timestamp,
         signal_notifications: &[SignalNotification],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        shared_market_data: &MarketDataEngine,
+        shared_market_data: impl Into<SharedFeeds<'a>>,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         if timestamp < start_ns {
             return Ok(StrategyEngineCycle {
@@ -522,14 +730,16 @@ impl StrategyEngine {
                 metrics: None,
                 pnl_mark_values: None,
                 order_intents: Vec::new(),
-                order_requests: Vec::new(),
+                order_requests: Default::default(),
                 action_records: Vec::new(),
             });
         }
 
         let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
-        self.index_feeds_in(shared_market_data);
-        let feeds_valid = self.feeds_valid_with(shared_market_data);
+        let feeds = shared_market_data.into();
+        self.index_feeds_in(feeds.data);
+        let feeds_valid = (feeds.all_valid && self.feed_indices.shared_complete)
+            || self.feeds_valid_with(feeds.data);
         let with_empty = self.with_empty_books(books);
         let books = &*with_empty;
         self.collect_cycle_from(
@@ -538,10 +748,7 @@ impl StrategyEngine {
             force_actor_evaluation,
             ActionTriggerType::TimeClock,
             fair_values,
-            CycleBooks::Shared {
-                books,
-                market_data: shared_market_data,
-            },
+            CycleBooks::Shared { books, feeds },
             feeds_valid,
         )
     }
@@ -718,8 +925,7 @@ impl StrategyEngine {
 
     fn cancel_all_intents(&self) -> Vec<OrderIntent> {
         self.order_manager
-            .orders()
-            .values()
+            .unordered_values()
             .filter(|order| {
                 order
                     .is_cancelable_with(self.order_manager.cancel_identifier_for(&order.instrument))
@@ -746,7 +952,13 @@ impl StrategyEngine {
         books: &CycleBooks<'_>,
     ) -> Result<CycleActions, OrderManagerError> {
         let market_data = match books {
-            CycleBooks::Shared { market_data, .. } => *market_data,
+            // A formerly crossed feed still needs the transition back to uncrossed.
+            CycleBooks::Shared { feeds, .. }
+                if feeds.all_valid && self.crossed_feeds.is_empty() =>
+            {
+                return Ok(CycleActions::default());
+            }
+            CycleBooks::Shared { feeds, .. } => feeds.data,
             CycleBooks::Deferred => &self.market_data,
         };
         let mut changed = false;
@@ -807,7 +1019,7 @@ impl StrategyEngine {
         &mut self,
         events: Vec<OrderEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
-        self.process_order_group(events, None)
+        self.process_order_group(events, None, true)
             .map_err(|failure| failure.error)
     }
 
@@ -826,7 +1038,7 @@ impl StrategyEngine {
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
-        self.process_order_group(events, Some((fair_values, books)))
+        self.process_order_group(events, Some((fair_values, books)), true)
             .map_err(|failure| failure.error)
     }
 
@@ -837,6 +1049,7 @@ impl StrategyEngine {
             &BTreeMap<SignalId, SignalSnapshot>,
             &BTreeMap<InstrumentId, BookEvent>,
         )>,
+        run_actors: bool,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderEventGroupFailure> {
         let snapshots;
         let aggregate;
@@ -861,16 +1074,11 @@ impl StrategyEngine {
         for event in events {
             let (cycle, actor_order_event) = match self.apply_order_event(event, fair_values, books) {
                 Ok(applied) => applied,
-                Err(error @ OrderManagerError::PrunedOrderFill { .. }) => {
+                Err(error) => {
                     errors.push(error);
                     // Keep subsequent responses aligned with their venue timings.
                     cycles.push(StrategyEngineOrderEventCycle::default());
                     continue;
-                }
-                Err(error) if errors.is_empty() => return Err(error.into()),
-                Err(error) => {
-                    errors.push(error);
-                    break;
                 }
             };
             if let Some(applied_order_event) = &cycle.applied_order_event {
@@ -891,6 +1099,10 @@ impl StrategyEngine {
                 OrderManagerError::MultipleOrderErrors(errors)
             };
             return Err(OrderEventGroupFailure { error, cycles });
+        }
+        if !run_actors {
+            self.sync_resting_orders_if_dirty();
+            return Ok(cycles);
         }
         if let Some(last_applied) = last_applied {
             let timestamp = last_applied.timestamp();
@@ -921,7 +1133,11 @@ impl StrategyEngine {
             record_profile_counter(&mut self.profile.actor_intents, actor_start);
             #[cfg(feature = "profiling")]
             let order_manager_start = profile_start(self.profile.enabled());
-            let order_requests = self.apply_intents_with_books(order_intents.clone(), timestamp, books)?;
+            let order_requests =
+                match self.apply_intents_with_books(&order_intents, timestamp, books) {
+                    Ok(requests) => requests,
+                    Err(error) => return Err(OrderEventGroupFailure { error, cycles }),
+                };
             #[cfg(feature = "profiling")]
             record_profile_counter(
                 &mut self.profile.order_manager_apply_intents,
@@ -993,12 +1209,14 @@ impl StrategyEngine {
         if let Some(applied_order_event) = &applied_order_event {
             self.cancel_recovery
                 .record_event(applied_order_event, &self.order_manager);
-            self.mark_resting_orders_dirty();
             let internal_order_id = applied_order_event.internal_order_id();
             let Some(order) = self.order_manager.live_order(internal_order_id) else {
                 return Err(OrderManagerError::UnknownOrder(internal_order_id.clone()));
             };
             let order = order.clone();
+            self.resting_order_sync
+                .mark(&self.strategy, &order.actor_id, &order.instrument, true);
+            self.own_resting_orders_dirty = true;
             if let Some(policy) = &mut self.submit_reject_policy {
                 match applied_order_event {
                     OrderEvent::Accepted { .. } => policy.record_accepted_order(&order),
@@ -1070,7 +1288,7 @@ impl StrategyEngine {
             metrics,
             response_bbo,
             order_intents: Vec::new(),
-            order_requests: Vec::new(),
+            order_requests: Default::default(),
             action_records: Vec::new(),
             fill_record,
         };
@@ -1113,22 +1331,39 @@ impl StrategyEngine {
         #[cfg(feature = "profiling")]
         let cycle_start = profile_start(self.profile.enabled());
         let prior_mode = self.strategy.state.mode;
-        let pnl_mark_values = self.pnl_mark_values_from(fair_values);
-        let metrics = self.mark_to_pnl_mark_values(pnl_mark_values.as_ref(), timestamp);
+        let (shared_marks, actor_valuation_changed, cached) = match &books {
+            CycleBooks::Shared { feeds, .. } => {
+                (feeds.marks, feeds.actor_valuation_changed, feeds.cached_metrics)
+            }
+            CycleBooks::Deferred => (None, None, None),
+        };
+        let pnl_mark_values = if shared_marks.is_some() {
+            None
+        } else {
+            self.pnl_mark_values_from(fair_values)
+        };
+        let marks = shared_marks.or(pnl_mark_values.as_ref());
+        let metrics = cached
+            .copied()
+            .or_else(|| self.mark_to_pnl_mark_values(marks, timestamp));
         // After the marks, whose pause and resume it overrides, and before the
         // Actors, so they see the mode it sets. Only here: an order event's
         // cycle is for that order, and a boundary is not one of its events.
         self.strategy.state.apply_trading_hours(timestamp);
         // After the marks too, which may have just entered `ReducePosition`.
-        self.strategy.stop_reduce_position_when_flat(
-            self.order_manager.has_open_orders(),
-            pnl_mark_values.as_ref(),
-        );
+        self.strategy
+            .stop_reduce_position_when_flat(self.order_manager.has_open_orders(), marks);
         let metrics = metrics.map(|metrics| StrategyMetrics {
             mode: self.strategy.state.mode,
             ..metrics
         });
-        let notifications = signal_notifications.as_slice();
+        let actor_notifications = match &signal_notifications {
+            CycleNotifications::Store(raw) => self
+                .valuation_batch
+                .actor_notifications(&self.market_data, raw.as_slice()),
+            CycleNotifications::Omit(shared) => std::borrow::Cow::Borrowed(*shared),
+        };
+        let notifications = actor_notifications.as_ref();
         // A rate-limit wait or submit-reject side block that ended evaluates
         // every Actor, which a quiet book need not prompt soon.
         let rate_limit_released = self
@@ -1162,15 +1397,28 @@ impl StrategyEngine {
             || side_block_released
             || self.strategy.state.mode != prior_mode
             || (feeds_valid && std::mem::take(&mut self.held_for_unseeded_feeds));
-        // A traded book can arrive after its valuation has settled. Wake
-        // only Actors on that instrument, even without a Signal change.
-        let first_books = self.feed_indices.take_first_books();
+        // A first frame or a changed best price wakes only the Actors trading
+        // that instrument, even when their valuations are unchanged.
+        let data = match &books {
+            CycleBooks::Deferred => &self.market_data,
+            CycleBooks::Shared { feeds, .. } => feeds.data,
+        };
+        self.feed_indices
+            .track_traded_books(data, self.strategy.actors());
+        self.feed_indices.update_book_wakeups(data);
+        let mut single_update = None;
         if !feeds_valid
             || (!force_all
-                && first_books.is_empty()
-                && !self
-                    .strategy
-                    .actor_valuation_notifications_changed(notifications))
+                && self.feed_indices.book_wakeups.is_empty()
+                && !actor_valuation_changed.unwrap_or_else(|| {
+                    single_update = self.strategy.single_valuation_update(notifications);
+                    match single_update {
+                        Some(update) => update.has_changes(),
+                        None => self
+                            .strategy
+                            .actor_valuation_notifications_changed(notifications),
+                    }
+                }))
         {
             // An invalid feed keeps Actors from running, so a cancel-only or
             // `ReducePosition` mode must cancel open orders here rather than
@@ -1245,20 +1493,54 @@ impl StrategyEngine {
             }
         };
         self.sync_resting_orders_if_dirty();
-        #[cfg(feature = "profiling")]
-        let actor_start = profile_start(self.profile.enabled());
-        let order_intents = self.strategy.collect_actor_intents_from_updates_and_books(
-            fair_values,
-            books,
-            notifications,
-            force_all,
-            &first_books,
-        );
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.actor_intents, actor_start);
+        let order_intents = if matches!(signal_notifications, CycleNotifications::Omit(_))
+            && !force_all
+            && self.feed_indices.book_wakeups.is_empty()
+            && self.strategy.holds_quotes(fair_values)
+        {
+            Vec::new()
+        } else {
+            #[cfg(feature = "profiling")]
+            let actor_start = profile_start(self.profile.enabled());
+            let intents = self.strategy.collect_actor_intents_from_updates_and_books(
+                fair_values,
+                books,
+                notifications,
+                force_all,
+                &self.feed_indices.book_wakeups,
+                single_update,
+            );
+            #[cfg(feature = "profiling")]
+            record_profile_counter(&mut self.profile.actor_intents, actor_start);
+            intents
+        };
+        // An empty batch can still retry a rolled-back cancel or release a
+        // deferred cancel. Backoff history alone needs no processing here.
+        // Keep retention cleanup on the same timestamp as apply_intents.
+        if order_intents.is_empty()
+            && matches!(signal_notifications, CycleNotifications::Omit(_))
+            && self.cancel_recovery.is_empty()
+            && !self
+                .rate_limit_backoff
+                .has_owed_cancels_due(timestamp, &self.order_manager)
+        {
+            self.order_manager.prune_ended_unfilled(timestamp);
+            let cycle = StrategyEngineCycle {
+                signal_notifications: signal_notifications.into_stored(),
+                end_of_packet_signal_notifications: Vec::new(),
+                metrics,
+                pnl_mark_values,
+                order_intents,
+                order_requests: Default::default(),
+                action_records: Vec::new(),
+            };
+            #[cfg(feature = "profiling")]
+            record_profile_counter(&mut self.profile.collect_cycle, cycle_start);
+            return Ok(cycle);
+        }
         #[cfg(feature = "profiling")]
         let order_manager_start = profile_start(self.profile.enabled());
-        let order_requests = match self.apply_intents_with_books(order_intents.clone(), timestamp, books) {
+        let order_requests = match self.apply_intents_with_books(&order_intents, timestamp, books) {
             Ok(requests) => requests,
             Err(error) => {
                 self.revert_unsent_requests(&crossed_cancels.order_requests);
@@ -1297,6 +1579,7 @@ impl StrategyEngine {
         timestamp: Timestamp,
         cycle: &mut StrategyEngineCycle,
     ) -> Result<(), OrderManagerError> {
+        self.capture_valuations();
         let signal_notifications = self.market_data.on_before_end_of_packet();
         self.collect_signal_tail(
             timestamp,
@@ -1313,6 +1596,7 @@ impl StrategyEngine {
         timestamp: Timestamp,
         cycle: &mut StrategyEngineCycle,
     ) -> Result<(), OrderManagerError> {
+        self.capture_valuations();
         let signal_notifications = self.market_data.on_before_end_of_packet();
         self.collect_signal_tail(
             timestamp,
@@ -1334,11 +1618,15 @@ impl StrategyEngine {
     ) -> Result<(), OrderManagerError> {
         #[cfg(feature = "profiling")]
         let cycle_start = profile_start(self.profile.enabled());
-        let notifications = signal_notifications.as_slice();
+        let raw = signal_notifications.as_slice();
+        let actor_notifications = self
+            .valuation_batch
+            .actor_notifications(&self.market_data, raw);
+        let notifications = actor_notifications.as_ref();
         let actor_values_changed = self
             .strategy
             .actor_valuation_notifications_changed(notifications);
-        let pnl_values_changed = self.pnl_mark_signal_notifications_changed(notifications);
+        let pnl_values_changed = self.pnl_mark_signal_notifications_changed(raw);
         if actor_values_changed || pnl_values_changed {
             let fair_values = self.signal_snapshots();
             if pnl_values_changed {
@@ -1427,7 +1715,7 @@ impl StrategyEngine {
         record_profile_counter(&mut self.profile.actor_intents, actor_start);
         #[cfg(feature = "profiling")]
         let order_manager_start = profile_start(self.profile.enabled());
-        let order_requests = self.apply_intents_with_books(order_intents.clone(), timestamp, books)?;
+        let order_requests = self.apply_intents_with_books(&order_intents, timestamp, books)?;
         #[cfg(feature = "profiling")]
         record_profile_counter(
             &mut self.profile.order_manager_apply_intents,
@@ -1466,9 +1754,28 @@ impl StrategyEngine {
         #[cfg(feature = "profiling")]
         let mark_start = profile_start(self.profile.enabled());
         let metrics = if let Some(valuations) = pnl_mark_values {
-            let position_value = self.strategy.position_value(valuations)?;
-            let starting_position_value = self.strategy.starting_position_value(valuations)?;
-            let representative_fair_value = self.representative_pnl_mark(valuations)?;
+            let (instrument, &representative_fair_value) = valuations.first_key_value()?;
+            let (position_value, starting_position_value) = if valuations.len() == 1 {
+                let value = |positions: &BTreeMap<InstrumentId, f64>| {
+                    match positions.first_key_value() {
+                        None => Some(0.0),
+                        Some((id, quantity)) if positions.len() == 1 && id == instrument => {
+                            // Preserve the signed-zero behavior of the general sum.
+                            Some(0.0 + quantity * representative_fair_value)
+                        }
+                        _ => None,
+                    }
+                };
+                (
+                    value(self.strategy.positions_by_instrument())?,
+                    value(self.strategy.starting_positions_by_instrument())?,
+                )
+            } else {
+                (
+                    self.strategy.position_value(valuations)?,
+                    self.strategy.starting_position_value(valuations)?,
+                )
+            };
             self.strategy.state.mark_to_position_value_at(
                 representative_fair_value,
                 position_value,
@@ -1519,13 +1826,6 @@ impl StrategyEngine {
             valuations.insert(instrument.clone(), value);
         }
         Some(valuations)
-    }
-
-    fn representative_pnl_mark(&self, valuations: &BTreeMap<InstrumentId, f64>) -> Option<f64> {
-        valuations
-            .keys()
-            .next()
-            .and_then(|instrument| valuations.get(instrument).copied())
     }
 
     fn signal_snapshots(&mut self) -> BTreeMap<SignalId, SignalSnapshot> {
@@ -1666,22 +1966,18 @@ impl StrategyEngine {
             return;
         }
         self.order_manager.revert_unsent_requests(requests);
-        self.mark_resting_orders_dirty();
-    }
-
-    fn mark_resting_orders_dirty(&mut self) {
-        self.resting_orders_dirty = true;
+        self.resting_order_sync = RestingOrderSync::Full;
         self.own_resting_orders_dirty = true;
     }
 
     fn sync_resting_orders_if_dirty(&mut self) {
-        if !self.resting_orders_dirty {
+        if matches!(self.resting_order_sync, RestingOrderSync::Clean) {
             return;
         }
         #[cfg(feature = "profiling")]
         let start = profile_start(self.profile.enabled());
-        self.strategy.sync_resting_orders(&self.order_manager);
-        self.resting_orders_dirty = false;
+        self.resting_order_sync
+            .sync(&mut self.strategy, &self.order_manager);
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.sync_resting_orders, start);
     }
@@ -1690,17 +1986,25 @@ impl StrategyEngine {
         &mut self,
         order_intents: Vec<OrderIntent>,
         timestamp: Timestamp,
-    ) -> Result<Vec<OrderRequest>, OrderManagerError> {
+    ) -> Result<monte_execution::OrderRequests, OrderManagerError> {
         let order_intents = self
             .cancel_recovery
             .filter_intents(order_intents, &self.order_manager);
         let order_intents = self.filter_submit_reject_policy(order_intents, timestamp);
-        let order_intents =
+        let mut order_intents =
             self.rate_limit_backoff
                 .filter_intents(order_intents, timestamp, &self.order_manager);
-        let order_requests = self.order_manager.apply_intents(order_intents, timestamp)?;
+        let result = self
+            .order_manager
+            .apply_intents_inline(order_intents.drain(..), timestamp);
+        if order_intents.capacity() > self.intent_scratch.capacity() {
+            self.intent_scratch = order_intents;
+        }
+        let order_requests = result?;
         if !order_requests.is_empty() {
-            self.mark_resting_orders_dirty();
+            self.resting_order_sync
+                .mark_requests(&self.strategy, &order_requests);
+            self.own_resting_orders_dirty = true;
         }
         Ok(order_requests)
     }
@@ -1713,32 +2017,69 @@ impl StrategyEngine {
         let Some(policy) = &mut self.submit_reject_policy else {
             return order_intents;
         };
-        // Mirror `RateLimitBackoff::filter_intents`: when a side is blocked or
-        // an identical order is in its 5 s hold, a `ModifyLimit` must cancel
-        // its stale resting order rather than silently leaving it exposed on
-        // the book.
+        if !policy.has_blocks() {
+            return order_intents;
+        }
         order_intents
             .into_iter()
             .filter_map(|intent| {
                 if policy.allows_intent(&intent, timestamp) {
                     Some(intent)
                 } else {
-                    match intent {
-                        OrderIntent::ModifyLimit {
-                            actor_id,
-                            instrument,
-                            side,
-                            ..
-                        } => Some(OrderIntent::Cancel {
-                            actor_id,
-                            instrument,
-                            side,
-                        }),
-                        _ => None,
-                    }
+                    self.strategy.cancel_blocked_replacement(intent)
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn build_captured_actions(
+        &mut self,
+        requests: &[OrderRequest],
+        snapshots: &[ActionSnapshot],
+        #[cfg(feature = "profiling")] dispatched: bool,
+    ) -> Vec<ActionRecord> {
+        debug_assert_eq!(requests.len(), snapshots.len());
+        #[cfg(feature = "profiling")]
+        let start = profile_start(self.profile.enabled());
+        let records = requests
+            .iter()
+            .zip(snapshots)
+            .filter_map(|(request, snapshot)| {
+                let slot = self.strategy.actors().get(snapshot.actor?)?;
+                let mut context = DecisionContextRecord::new(
+                    self.order_manager.strategy_id().clone(),
+                    self.prod_strategy_id,
+                    slot.actor_type.clone(),
+                    snapshot.mode,
+                    snapshot.position,
+                    slot.valuation.clone(),
+                    &snapshot.fair,
+                    None,
+                )
+                .with_top_level_signals(vec![SignalRecord::from_snapshot(
+                    slot.valuation.clone(),
+                    &snapshot.fair,
+                )]);
+                context.bbo = snapshot.bbo;
+                Some(
+                    ActionRecord::from_order_request_with_live_order_and_trigger(
+                        request,
+                        context,
+                        self.order_manager.live_order(request.internal_order_id()),
+                        snapshot.trigger,
+                    ),
+                )
+            })
+            .collect();
+        #[cfg(feature = "profiling")]
+        if let Some(start) = start {
+            let elapsed = start.elapsed();
+            self.profile.action_records.record(elapsed);
+            if dispatched {
+                self.profile.action_records_after_send.record(elapsed);
+            }
+        }
+        records
     }
 
     fn action_records_for_requests_from(
@@ -1750,6 +2091,43 @@ impl StrategyEngine {
     ) -> Vec<ActionRecord> {
         #[cfg(feature = "profiling")]
         let start = profile_start(self.profile.enabled());
+        if let Some(snapshots) = &mut self.action_snapshots {
+            for request in requests {
+                let actor_id = match request {
+                    OrderRequest::Submit(r) => &r.actor_id,
+                    OrderRequest::Replace(r) => &r.submit.actor_id,
+                    OrderRequest::Cancel(r) => &r.actor_id,
+                };
+                let instrument = request.instrument();
+                let actor =
+                    self.strategy.actors().iter().position(|slot| {
+                        slot.actor.id() == actor_id && &slot.instrument == instrument
+                    });
+                // A protective cancel can be due even when a caller provides
+                // no valuation. Keep its record and mark the value invalid.
+                let fair = actor
+                    .and_then(|index| fair_values.get(&self.strategy.actors()[index].valuation))
+                    .cloned()
+                    .unwrap_or(SignalSnapshot {
+                        value: monte_signals::SignalValue::Number(0.0),
+                        is_valid: false,
+                    });
+                snapshots.push(ActionSnapshot {
+                    actor,
+                    mode: self.strategy.state.mode,
+                    position: self.strategy.position_for_instrument(instrument),
+                    fair,
+                    bbo: books
+                        .get(instrument)
+                        .map(BboRecord::from_book)
+                        .unwrap_or_default(),
+                    trigger: trigger_type,
+                });
+            }
+            #[cfg(feature = "profiling")]
+            record_profile_counter(&mut self.profile.action_snapshot_capture, start);
+            return Vec::new();
+        }
         let records = requests
             .iter()
             .filter_map(|request| {
@@ -1796,12 +2174,12 @@ impl StrategyEngine {
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Option<DecisionContextRecord> {
-        let (actor_id, instrument) = match request {
-            OrderRequest::Submit(r) => (&r.actor_id, &r.instrument),
-            OrderRequest::Replace(r) => (&r.submit.actor_id, &r.submit.instrument),
-            OrderRequest::Cancel(r) => (&r.actor_id, &r.instrument),
-        };
-        self.decision_context_for_actor(actor_id, instrument, fair_values, books)
+        self.decision_context_for_actor(
+            request.actor_id(),
+            request.instrument(),
+            fair_values,
+            books,
+        )
     }
 
     fn decision_context_for_order(

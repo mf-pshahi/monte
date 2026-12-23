@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import itertools
 import json
@@ -32,6 +32,7 @@ from monte.market_data.colo import (
     colo_root,
     require_colo,
 )
+from monte.market_data.funding import funding_instruments, prefetch_range
 from monte.market_data.fallback import (
     allows_tardis_fallback,
     prefetch_tardis_gaps,
@@ -204,6 +205,7 @@ class HistoricalResearchClient:
         runner: Runner | None = None,
         segment_window_start: str | int | None = None,
         segment_window_end: str | int | None = None,
+        require_end_coverage: bool = False,
     ) -> list[FetchPlan]:
         """Fetch the day partitions `start` to `end` touch. With a segment
         window, fetch only the segments that overlap it, not whole days."""
@@ -293,6 +295,7 @@ class HistoricalResearchClient:
                 fallback_market_data_root=self.config.fallback_market_data_root,
                 fallback_catalog_root=self.config.fallback_catalog_root,
                 fallback_store=fallback_store,
+                require_end_coverage=require_end_coverage,
                 channel=channel,
                 execute=execute,
                 refresh_manifest=refresh_manifest,
@@ -628,7 +631,10 @@ class RemoteHistoricalResearchClient:
             shard_jobs: list[tuple[JsonObject, Path, int, int]] = []
             for shard_index, (shard_start_ns, shard_end_ns) in enumerate(shard_ranges):
                 shard_payload = json.loads(json.dumps(payload))
-                shard_payload["start_ts"] = shard_start_ns
+                # A run's clocks first tick after its start, so a later shard
+                # starts early enough to sample a tick on its boundary. The
+                # merge drops any row before it.
+                shard_payload["start_ts"] = shard_start_ns - (shard_index > 0)
                 shard_payload["end_ts"] = min(
                     end_ns,
                     shard_end_ns + lookahead_padding_ns,
@@ -740,6 +746,7 @@ class RemoteHistoricalResearchClient:
         simulation: StrategySimulation | JsonObject,
         *,
         prefetch: bool = True,
+        prefetch_funding: bool = True,
         channel: str = DEFAULT_CHANNEL,
         refresh_manifest: bool = True,
         runner: Runner | None = None,
@@ -792,23 +799,9 @@ class RemoteHistoricalResearchClient:
             uploads.append((spec_path, remote_spec_path))
             self._upload_remote_files(runner, [remote_dir], uploads)
 
-            if prefetch:
-                runner(
-                    self._ssh_argv(
-                        _join_remote_commands_in_dir(
-                            str(self.config.repo_path),
-                            [
-                                self._remote_prefetch_command(
-                                    instruments=instruments,
-                                    start=str(_simulation_prefetch_start(payload)),
-                                    end=str(end),
-                                    channel=channel,
-                                    refresh_manifest=refresh_manifest,
-                                )
-                            ],
-                        )
-                    )
-                )
+            self._prefetch_simulation(
+                payload, instruments, prefetch, prefetch_funding, channel, refresh_manifest, runner
+            )
 
             remote_start = time.perf_counter()
             runner(
@@ -866,6 +859,7 @@ class RemoteHistoricalResearchClient:
         simulation: StrategySimulationBatch | JsonObject,
         *,
         prefetch: bool = True,
+        prefetch_funding: bool = True,
         channel: str = DEFAULT_CHANNEL,
         refresh_manifest: bool = True,
         runner: Runner | None = None,
@@ -937,23 +931,9 @@ class RemoteHistoricalResearchClient:
                 [*strategy_uploads, (spec_path, remote_spec_path)],
             )
 
-            if prefetch:
-                runner(
-                    self._ssh_argv(
-                        _join_remote_commands_in_dir(
-                            str(self.config.repo_path),
-                            [
-                                self._remote_prefetch_command(
-                                    instruments=instruments,
-                                    start=str(_simulation_prefetch_start(payload)),
-                                    end=str(end),
-                                    channel=channel,
-                                    refresh_manifest=refresh_manifest,
-                                )
-                            ],
-                        )
-                    )
-                )
+            self._prefetch_simulation(
+                payload, instruments, prefetch, prefetch_funding, channel, refresh_manifest, runner
+            )
 
             remote_start = time.perf_counter()
             runner(
@@ -1013,6 +993,95 @@ class RemoteHistoricalResearchClient:
             stderr="",
         )
 
+    def prefetch_funding(
+        self,
+        simulation: StrategySimulation | StrategySimulationBatch | JsonObject,
+        *,
+        refresh_manifest: bool = False,
+        binary: str = "target/release/funding_sync",
+        runner: Runner | None = None,
+    ) -> None:
+        """Fetch and check only funding on the research host before a sweep."""
+        payload = simulation_spec_dict(simulation)
+        commands = self._funding_prefetch_commands(payload, refresh_manifest, check_binary=binary)
+        if commands:
+            command = _join_remote_commands_in_dir(str(self.config.repo_path), commands)
+            (runner or _run_checked)(self._ssh_argv(command))
+
+    def _prefetch_simulation(
+        self,
+        payload: JsonObject,
+        instruments: Sequence[str],
+        books: bool,
+        funding: bool,
+        channel: str,
+        refresh_manifest: bool,
+        runner: Runner,
+    ) -> None:
+        commands = []
+        if books:
+            commands.append(
+                self._remote_prefetch_command(
+                    instruments=instruments,
+                    start=str(_simulation_prefetch_start(payload)),
+                    require_end_coverage=True,
+                    end=str(_simulation_prefetch_end(payload)),
+                    channel=channel,
+                    refresh_manifest=refresh_manifest,
+                )
+            )
+        if funding:
+            commands.extend(self._funding_prefetch_commands(payload, refresh_manifest))
+        if commands:
+            runner(self._ssh_argv(_join_remote_commands_in_dir(str(self.config.repo_path), commands)))
+
+    def _funding_prefetch_commands(
+        self,
+        payload: JsonObject,
+        refresh_manifest: bool,
+        *,
+        check_binary: str | None = None,
+    ) -> list[str]:
+        instruments = funding_instruments(payload)
+        if not instruments:
+            return []
+        universal = replace(
+            self.config,
+            colo="univ",
+            fallback_colos=(),
+            market_data_root=payload.get("funding_root")
+            or Path(self.config.market_data_root).parent / "univ",
+            catalog_root=Path(self.config.catalog_root).parent / "univ",
+            fallback_market_data_root=None,
+            fallback_catalog_root=None,
+        )
+        commands = [
+            RemoteHistoricalResearchClient(universal)._remote_prefetch_command(
+                instruments=instruments,
+                start=str(payload["start_ns"]),
+                end=str(payload["end_ns"]),
+                channel=DEFAULT_CHANNEL,
+                refresh_manifest=refresh_manifest,
+            )
+            + " --funding"
+        ]
+        # Ordinary runs validate in the simulation binary. A standalone
+        # prefetch must detect withheld days before a sweep starts.
+        if check_binary:
+            commands.append(
+                shlex.join(
+                    [
+                        check_binary,
+                        "--check",
+                        str(universal.market_data_root),
+                        str(payload["start_ns"]),
+                        str(payload["end_ns"]),
+                        *instruments,
+                    ]
+                )
+            )
+        return commands
+
     def _remote_prefetch_command(
         self,
         *,
@@ -1021,6 +1090,7 @@ class RemoteHistoricalResearchClient:
         end: str,
         channel: str,
         refresh_manifest: bool,
+        require_end_coverage: bool = False,
     ) -> str:
         args = [
             self.config.python_bin,
@@ -1044,6 +1114,8 @@ class RemoteHistoricalResearchClient:
         ]
         if refresh_manifest:
             args.append("--refresh-manifest")
+        if require_end_coverage:
+            args.append("--require-end-coverage")
         for fc in self.config.fallback_colos:
             args.extend(["--fallback-colo", fc])
         if self.config.fallback_market_data_root is not None:
@@ -1137,14 +1209,25 @@ def main(argv: list[str] | None = None) -> int:
                 fallback_catalog_root=args.fallback_catalog_root,
             )
         )
-        plans = client.prefetch(
-            args.instrument,
-            start=args.start,
-            end=args.end,
-            channel=args.channel,
-            execute=args.execute,
-            refresh_manifest=args.refresh_manifest,
-        )
+        if args.funding:
+            if args.colo != "univ":
+                parser.error("--funding requires --colo univ")
+            plans = prefetch_range(
+                instruments=args.instrument, start=args.start, end=args.end,
+                market_data_root=args.market_data_root, catalog_root=args.catalog_root,
+                store=client.config.object_store, execute=args.execute,
+                refresh_manifest=args.refresh_manifest, rclone_bin=args.rclone_bin,
+            )
+        else:
+            plans = client.prefetch(
+                args.instrument,
+                start=args.start,
+                end=args.end,
+                channel=args.channel,
+                execute=args.execute,
+                refresh_manifest=args.refresh_manifest,
+                require_end_coverage=args.require_end_coverage,
+            )
         print(json.dumps({"plans": [plan.to_dict() for plan in plans]}, indent=2))
         return 0
 
@@ -1601,6 +1684,12 @@ def _arg_parser() -> argparse.ArgumentParser:
     prefetch.add_argument("--fallback-catalog-root", default=None)
     prefetch.add_argument("--rclone-bin", default="rclone")
     prefetch.add_argument("--refresh-manifest", action="store_true")
+    prefetch.add_argument("--funding", action="store_true", help="fetch universal funding, including today")
+    prefetch.add_argument(
+        "--require-end-coverage",
+        action="store_true",
+        help="Check Tardis fallback through the exact end of a simulation window.",
+    )
     prefetch.add_argument("--execute", action="store_true")
     return parser
 
@@ -1722,6 +1811,17 @@ def _simulation_prefetch_start(payload: JsonObject) -> int:
         return parse_timestamp_ns(init_ns)
     start_ns = parse_timestamp_ns(payload["start_ns"])
     return max(0, start_ns - _DEFAULT_SIGNAL_SAMPLING_WARMUP_NS)
+
+
+def _simulation_prefetch_end(payload: JsonObject) -> int:
+    """Return the latest timestamp strategy_simulation will read for `payload`.
+
+    Matches `replay_end_ns` in `crates/runtime/src/strategy_simulation/run.rs`:
+    a negative `fill_delta_vs_md_ms` reads that far past `end_ns`.
+    """
+    simulators = payload.get("simulators") or [payload.get("simulator") or {}]
+    lookahead_ms = max(-simulator.get("fill_delta_vs_md_ms", 0) for simulator in simulators)
+    return parse_timestamp_ns(payload["end_ns"]) + max(0, lookahead_ms) * 1_000_000
 
 
 if __name__ == "__main__":

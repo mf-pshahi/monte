@@ -60,7 +60,7 @@ strategy simulation.
 | `feeds` | no | Feed subscriptions. Python `Strategy` normally infers these from Actors and Signals. |
 | `feed_settings` | no | Instrument-to-settings map: per-instrument Engine book depth and feed policies (`max_book_depth_bps`, `seeding_mode`, `trades_lead_the_book`, `caps_book_depth`), applied uniformly across `signal_sampling`, `strategy_simulation`, and `monte_bot`. Also whether the strategy needs each feed's book (`requires_book`). See [Feed settings](../concepts/strategies/config.md#feed-settings). |
 | `global_position_projectors` | no | Projectors that convert instrument positions into equivalent positions for actors, combining exposure across correlated or multi-venue instruments into one common unit so actors can skew and cap aggregate risk. |
-| `max_short_position` | no | Optional per-instrument short limit (e.g. with a limit of `100` and a long position of `+50`, up to `150` of working and new sells is allowed because `150 - 50 = 100` net short exposure). When an instrument's working and new sell quantity, less its position, would exceed it, a blocked sell submit is dropped and a blocked sell `ModifyLimit` is converted to a `Cancel` of the stale resting sell order. Working sells are every sell that could still fill: resting, cancel pending until confirmed, and unanswered IOCs. |
+| `max_short_position` | no | Optional per-instrument short limit (e.g. with a limit of `100` and a long position of `+50`, up to `150` of working and new sells is allowed because `150 - 50 = 100` net short exposure). When an instrument's working and new sell quantity, less its position, would exceed it, a blocked sell is dropped. For a blocked modify the strategy also requests cancellation of the stale sell. For a blocked single-level `submit_then_cancel` replacement it requests cancellation of every cancellable order for that Actor on the affected side, including any older quote left resting after a rejected cancel. The same cancellation rules apply to replacements blocked by the price collar or submit rejection policy. Working sells are every sell that could still fill: resting, cancel pending until confirmed, and unanswered IOCs. |
 | `max_order_price_deviation_bps` | no | Optional instrument-to-basis-points (`1 bps = 0.01%`) price collar (a hard band around the market price to block fat-finger or stale-model orders). When set for an instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose price deviates further than this from the instrument's own book `Microprice` (opposite-size-weighted BBO midpoint, excluding own resting orders; falling back to best bid or ask when one-sided) are blocked, with a blocked `ModifyLimit` converted to a `Cancel`. Fails closed if the book has no valid external reference price. |
 | `pnl_mark_signal` | no | Signal ID or instrument-to-Signal-ID map used to mark inventory for PnL monitoring. Formerly `pnl_valuation`, still accepted. |
 | `pnl_monitor_params` | yes | Drawdown and pause/resume parameters. |
@@ -386,8 +386,8 @@ Single-case simulation:
   "strategy_path": "strategy.json",
   "market_data_root": "tests/fixtures/market_data",
   "instruments": ["KURU2.MONUSDC", "COINBASE.MONUSD"],
-  "start_ns": 1782694800000000000,
-  "end_ns": 1782694860000000000,
+  "start_ns": 1796396400000000000,
+  "end_ns": 1796396460000000000,
   "default_tick_size": 0.000001,
   "tick_sizes": {
     "KURU2.MONUSDC": 0.000001
@@ -424,6 +424,8 @@ Top-level simulation fields:
 | `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, EdgeX and Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bitget and Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
 | `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bitget and Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
 | `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
+| `include_funding` | no | Replay [settled funding](../operations/data-backfill/README.md#perpetual-funding) on simulated perpetuals and nonzero perpetual starting positions. Unsupported perpetuals fail preflight. Defaults to `false` during archive rollout. Adds `funding_quote` to the summary. |
+| `funding_root` | no | Local funding archive root. Defaults to `MONTE_FUNDING_ROOT` when set, otherwise the `univ` sibling of `market_data_root`. |
 | `gas` | no | KURU2 instrument-to-gas map, for `direct` order entry. An instrument not listed pays no gas. See [Gas](#gas). |
 | `simulator` | yes unless `simulators` is used | Single executable-instrument simulator config. |
 | `simulators` | yes unless `simulator` is used | Multiple simulator configs. Use either `simulator` or `simulators`, not both. |
@@ -498,10 +500,12 @@ path. The Python API always names `summary_json`.
 | `states_csv` | Strategy mode changes: one row when the run is ready and one per mode change, with PnL, high-water mark, drawdown, fair value, and fair value validity. |
 | `summary_json` | The case's summary, the same JSON the run prints (for a batch, that case's entry under `strategies`), written once the run succeeds. |
 
-The summary JSON printed by the runner has top-level `pnl`, `closed_usd`
+The summary JSON printed by the runner has top-level `num_actions`, `pnl`, `closed_usd`
 (cash/realized PnL excluding the marked value of any open ending position,
-i.e. `pnl - ending_mark_value`), and `instr_stats`. Each traded instrument in
-`instr_stats` includes `ending_position`, `num_fills`, `volume`, `pass_volume`
+i.e. `pnl - ending_mark_value`), and `instr_stats`. `num_actions` counts all action
+records for the case across instruments, even when `actions_csv` is omitted.
+A modify counts as one action and contributes to both the submit and cancel
+attempt counters. Each traded instrument in `instr_stats` includes `ending_position`, `num_fills`, `volume`, `pass_volume`
 (passive/maker filled base volume), `aggr_volume` (aggressive/taker filled base
 volume), `num_submit_attempts`, `num_submit_rejects`, `num_submit_successes`,
 `num_cancel_attempts`, `num_cancel_rejects`, `num_cancel_successes`,

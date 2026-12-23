@@ -1044,17 +1044,24 @@ fn another_accounts_liquidation_filling_our_order_is_an_ordinary_fill() {
 fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
     let mut orders = orders();
     let first = resting(&mut orders, "o1", 281_474_976_710_700);
-    orders
-        .submit(&submit("o2", Side::Buy, 0.0097, 2500.0), NOW)
-        .unwrap();
+    // A full burst of queued placements must not count toward a strategy stop.
+    for n in 2..=7 {
+        orders
+            .submit(&submit(&format!("o{n}"), Side::Buy, 0.0097, 2500.0), NOW)
+            .unwrap();
+    }
     let lost = orders.lose_connection(NOW);
-    assert!(matches!(
-        lost.as_slice(),
-        [OrderEvent::Rejected {
-            reason: RejectReason::NotSent(_),
-            ..
-        }]
-    ));
+    assert_eq!(lost.len(), 6);
+    for (n, event) in (2..=7).zip(&lost) {
+        assert!(matches!(
+            event,
+            OrderEvent::Rejected {
+                internal_order_id,
+                reason: RejectReason::Reconnecting(_),
+                ..
+            } if internal_order_id.as_str() == format!("o{n}")
+        ));
+    }
     assert!(orders.needs_nonce());
     orders.set_next_nonce(50);
     let cancel_all = orders.cancel_all_batch(0, NOW).unwrap();
@@ -1145,6 +1152,9 @@ enum MockAction {
     Text(Value),
     Ping(Vec<u8>),
     Close,
+    CloseAndWait,
+    Abort,
+    Stall,
 }
 
 struct WsSend {
@@ -1181,6 +1191,8 @@ struct MockSocket {
     send_replies: Arc<Mutex<VecDeque<Value>>>,
     hold_sends: Arc<std::sync::atomic::AtomicBool>,
     held_replies: Arc<Mutex<Vec<Value>>>,
+    /// Action on the old connection just as a new one connects.
+    late_on_old: Arc<Mutex<Option<MockAction>>>,
 }
 
 impl MockSocket {
@@ -1190,14 +1202,17 @@ impl MockSocket {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (received_tx, received) = std_mpsc::channel();
         let (pongs_tx, pongs) = std_mpsc::channel();
-        let connections = Arc::new(Mutex::new(Vec::new()));
+        let connections: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<MockAction>>>> =
+            Arc::default();
         let send_replies = Arc::new(Mutex::new(VecDeque::new()));
         let hold_sends = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let held_replies = Arc::new(Mutex::new(Vec::new()));
+        let late_on_old = Arc::new(Mutex::new(None));
         let shared = connections.clone();
         let shared_replies = send_replies.clone();
         let shared_hold = hold_sends.clone();
         let shared_held = held_replies.clone();
+        let shared_late = late_on_old.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1207,7 +1222,13 @@ impl MockSocket {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 while let Ok((stream, _)) = listener.accept().await {
                     let (to_client, from_test) = tokio::sync::mpsc::unbounded_channel();
-                    shared.lock().unwrap().push(to_client);
+                    let mut connections = shared.lock().unwrap();
+                    if let Some(late) = shared_late.lock().unwrap().take() {
+                        let old = connections.last().unwrap();
+                        old.send(late).unwrap();
+                    }
+                    connections.push(to_client);
+                    drop(connections);
                     tokio::spawn(serve(
                         stream,
                         received_tx.clone(),
@@ -1228,6 +1249,7 @@ impl MockSocket {
             send_replies,
             hold_sends,
             held_replies,
+            late_on_old,
         }
     }
 
@@ -1356,7 +1378,12 @@ async fn serve(
                         let _ = pongs.send(payload.to_vec());
                         continue;
                     }
-                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(Message::Close(_))) => {
+                        // Flush tungstenite's queued close reply before dropping the stream.
+                        let _ = socket.flush().await;
+                        return;
+                    }
+                    None | Some(Err(_)) => return,
                     Some(Ok(_)) => continue,
                 };
                 let request: Value = serde_json::from_str(&text).unwrap();
@@ -1403,6 +1430,24 @@ async fn serve(
                 }
                 Some(MockAction::Ping(payload)) => {
                     socket.send(Message::Ping(payload.into())).await.unwrap();
+                }
+                Some(MockAction::CloseAndWait) => {
+                    // A queued heartbeat Pong is no proof of overlap. Keep TCP open
+                    // so the client can still write after the peer initiates Close.
+                    socket.send(Message::Pong(Vec::new().into())).await.unwrap();
+                    socket.close(None).await.unwrap();
+                    while let Some(Ok(frame)) = socket.next().await {
+                        if frame.is_close() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                Some(MockAction::Abort) => return,
+                Some(MockAction::Stall) => {
+                    // Leave the connection open without answering the renewal probe.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    return;
                 }
                 Some(MockAction::Close) | None => {
                     let _ = socket.close(None).await;
@@ -2316,7 +2361,7 @@ fn commands_queued_during_recovery_are_timed() {
             event,
             OrderEvent::Rejected { internal_order_id, reason, .. }
                 if internal_order_id.as_str() == "o2"
-                    && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+                    && matches!(reason, RejectReason::Reconnecting(text) if text.contains("reconnecting"))
         )),
         "{events:?}"
     );
@@ -2963,6 +3008,41 @@ fn split_orders() -> LighterOrders {
 }
 
 #[test]
+fn flush_consumes_ready_refill_before_signing_queued_order() {
+    let mut o = orders();
+    let (mut refill, finish) = super::signing::refill::Refill::controlled();
+    o.start_refill(&mut refill).unwrap();
+    o.submit(&submit("maker", Side::Buy, 0.0098, 2500.), NOW).unwrap();
+    finish();
+    assert!(o.take_for_flush(&mut refill, 0, NOW).unwrap().is_some());
+    assert!(!refill.busy());
+    // A refill installed after signing would leave one unused entry.
+    let mut missing = 0;
+    while o.precompute_one().unwrap() {
+        missing += 1;
+    }
+    assert_eq!(missing, super::signing::PRECOMPUTE_POOL_SIZE);
+}
+
+#[tokio::test]
+async fn split_refill_replenishes_only_the_depleted_taker() {
+    let mut o = split_orders();
+    while o.precompute_one().unwrap() {}
+    o.submit(&ioc("taker", Side::Buy, 0.0102, 2500.), NOW).unwrap();
+    assert!(o.take_for(1, NOW).unwrap().is_some());
+    assert!(!o.signer().needs_precompute());
+    assert!(o.needs_precompute());
+
+    let mut refill = super::signing::refill::Refill::new().unwrap();
+    o.start_refill(&mut refill).unwrap();
+    let (key, item) = refill.next().await.unwrap();
+    assert_eq!(key, 1);
+    o.finish_refill(key, item);
+    assert!(!o.needs_precompute());
+    assert!(!o.signer().needs_precompute());
+}
+
+#[test]
 fn split_keys_keep_cancels_after_their_placements_and_isolate_nonce_failures() {
     let mut o = split_orders();
     let mut gtc = submit("gtc", Side::Sell, 0.0102, 2500.);
@@ -3034,7 +3114,14 @@ fn split_keys_taker_saturation_does_not_block_maker_cancel() {
     o.cancel(&cancel("alo"));
     let batch = take(&mut o);
     assert_eq!(txs(&batch)[0].1["Nonce"], 41);
-    assert_eq!(o.lose_connection(NOW).len(), 1);
+    assert!(matches!(
+        o.lose_connection(NOW).as_slice(),
+        [OrderEvent::Rejected {
+            internal_order_id,
+            reason: RejectReason::Reconnecting(_),
+            ..
+        }] if internal_order_id.as_str() == "held"
+    ));
     assert!(!o.has_in_flight());
     assert!(!o.has_queued_requests());
 }
@@ -3219,12 +3306,106 @@ fn lost_taker_socket_reconciles_open_maker_order() {
 fn split_keys_renew_only_the_authenticated_socket() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let mut venue = super::live::spawn_for_renewal(split_live_config(&socket, &api)).unwrap();
+    let (_, begin) = tokio::sync::oneshot::channel();
+    let mut venue =
+        super::live::spawn_for_renewal(split_live_config(&socket, &api), begin).unwrap();
     socket.expect_subscription("account_tx");
     socket.expect_subscription("account_tx");
     assert_eq!(socket.connection_count(), 3);
     venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
     assert_eq!(socket.expect_send().txs()[0].1["ApiKeyIndex"], 5);
+}
+
+fn open_order_before_renewal(
+    socket: &MockSocket,
+    api: &MockApi,
+) -> (crate::worker::WorkerVenue, ClientIndex) {
+    // Renewal waits for the held reply.
+    socket.hold_sends();
+    let (begin, begun) = tokio::sync::oneshot::channel();
+    let mut venue = super::live::spawn_for_renewal(live_config(socket, api), begun).unwrap();
+    venue
+        .submit(submit("o1", Side::Buy, 0.0098, 2500.0))
+        .unwrap();
+    begin.send(()).unwrap();
+    let index = socket.expect_send().txs()[0].1["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    socket.send(ws_order(index, 700, "open", "0.0"));
+    wait_for(&mut venue, |events| !events.is_empty());
+    (venue, index)
+}
+
+/// A fill Lighter sends on the old connection while a renewal opens the new
+/// one is applied, not dropped with the old socket.
+#[test]
+fn renewal_applies_a_fill_sent_on_the_old_connection() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = open_order_before_renewal(&socket, &api);
+    let fill = trade_json(1, index, 700, Side::Buy, "1000.0", true);
+    *socket.late_on_old.lock().unwrap() = Some(MockAction::Text(trades(vec![fill])));
+    socket.release_sends();
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Filled { quantity, .. }] if *quantity == 1000.0),
+        "{events:?}"
+    );
+    // Wait for the worker to finish draining and service the replacement.
+    socket.send_ping(vec![1]);
+    assert_eq!(socket.expect_pong(), vec![1]);
+    assert_eq!(socket.connection_count(), 2);
+    venue.check_health().unwrap();
+}
+
+fn assert_renewal_recovers_missed_fill(action: MockAction) {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = open_order_before_renewal(&socket, &api);
+    api.reply(
+        "accountInactiveOrders",
+        json!({"code": 200, "orders": [
+            order_json(index, 700, "canceled", "2500.0", "1000.0"),
+        ]}),
+    );
+    let now_ms = now_timestamp_ns() / 1_000_000;
+    api.reply(
+        "trades",
+        json!({"code": 200, "trades": [
+            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, now_ms),
+        ]}),
+    );
+    api.reply("account", account_reply("1000.0"));
+    *socket.late_on_old.lock().unwrap() = Some(action);
+    socket.release_sends();
+
+    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 1000.0),
+        "{events:?}"
+    );
+    assert_eq!(socket.connection_count(), 3);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_when_the_peer_closes_before_subscription() {
+    assert_renewal_recovers_missed_fill(MockAction::CloseAndWait);
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_after_an_abrupt_disconnect() {
+    assert_renewal_recovers_missed_fill(MockAction::Abort);
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_after_a_malformed_frame() {
+    assert_renewal_recovers_missed_fill(MockAction::Text(json!({"type": 42})));
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_when_the_old_socket_stalls() {
+    assert_renewal_recovers_missed_fill(MockAction::Stall);
 }
 
 #[test]
