@@ -37,6 +37,7 @@ pub mod markout_mark;
 pub mod okx;
 mod onchain;
 pub mod order_rules;
+pub(crate) mod own_order_valuation;
 pub mod output_access;
 pub mod polymarket;
 pub mod kalshi;
@@ -147,7 +148,7 @@ where
     if !has_kuru_trade_order(packet) {
         return Ok(Vec::new());
     }
-    let orders: Vec<&LiveOrder> = runner.engine.order_manager.orders().values().collect();
+    let orders: Vec<&LiveOrder> = runner.engine.order_manager.ordered_values().collect();
     let events: Vec<OrderEvent> = kuru_market_data_order_fills(packet, &orders)
         .map_err(StrategyRunnerError::Strategy)?
         .into_iter()
@@ -622,6 +623,19 @@ pub(crate) fn build_live_sim_strategy_engine(
         order_rules,
         ExecutionMode::Simulated,
     )
+}
+
+/// Only for runners that consume final Actor valuations and do not expose
+/// intermediate Signal notifications. PnL marks must remain eager.
+fn configure_packet_valuations(engine: &mut StrategyEngine) {
+    engine.market_data.signal_graph.configure_packet_valuations(
+        engine
+            .strategy
+            .actors()
+            .iter()
+            .flat_map(|actor| actor.valuations()),
+        engine.pnl_mark_signals.values(),
+    );
 }
 
 enum ExecutionMode {

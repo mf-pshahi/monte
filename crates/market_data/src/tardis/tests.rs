@@ -3,6 +3,7 @@
 use super::config::BackfillConfig;
 use super::run_backfill;
 use crate::replay::HistoricalMarketDataReader;
+use crate::replay::fallback::missing_tardis_fallback_message;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use monte_core::{InstrumentId, Side};
@@ -947,6 +948,35 @@ async fn primary_to_tardis_to_primary_splice_preserves_monotonicity_book_and_pro
     );
 }
 
+/// The recorded BYBIT.MONUSDTP segments end at 15:14:58.644 and start again at
+/// 15:15:00. Replay windows that meet at 15:15:00 each see part of that gap.
+#[test]
+fn rotation_gap_at_a_window_edge_needs_no_fallback() {
+    use crate::replay::HistoricalReplayRun;
+
+    const SECOND: u64 = 1_000_000_000;
+    const ROTATION: u64 = 1_782_659_700 * SECOND;
+    let no_fallback = TempDir::new("rotation-gap");
+    let replay = |end_ns| {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/market_data");
+        let reader = HistoricalMarketDataReader::new(Some(fixtures))?
+            .with_fallback_market_data_root(Some(no_fallback.0.clone()))
+            .with_target_colo(Some("tok".to_owned()));
+        let instrument = InstrumentId::new("BYBIT.MONUSDTP");
+        let run = HistoricalReplayRun::new(reader, [instrument], ROTATION - 60 * SECOND, end_ns)?
+            .with_end_coverage_required();
+        let mut stream = run.load_continuous_packet_stream(60 * SECOND)?;
+        let packets = stream.by_ref().count();
+        stream.take_error().map(|()| packets)
+    };
+    assert!(replay(ROTATION + 60 * SECOND).unwrap() > 0);
+    assert!(replay(ROTATION).unwrap() > 0);
+    // Nothing recorded reaches this end, so it is still a gap to fill.
+    let error = replay(ROTATION - SECOND).unwrap_err();
+    assert!(format!("{error:#}").contains("no primary or Tardis fallback archive covers"));
+}
+
 #[tokio::test]
 async fn mid_day_seed_snapshot_precedes_future_full_snapshot() {
     let tmp = TempDir::new("mid-day-full-snap");
@@ -1087,5 +1117,24 @@ async fn flush_trailing_snapshots_opens_final_partial_segment() {
     assert!(
         packets.iter().any(|p| p.timestamp() == t60),
         "expected trailing segment snapshot at t60"
+    );
+}
+
+#[test]
+fn backfill_command_covers_a_gap_within_one_second() {
+    let gap_start = 1_782_659_698_250_000_000;
+    let message = missing_tardis_fallback_message(
+        &InstrumentId::from("BYBIT.MONUSDTP"),
+        gap_start,
+        gap_start + 500_000_000,
+        Path::new("/data/trds"),
+    );
+    assert!(
+        message.contains("--start 2026-06-28T15:14:58.250Z "),
+        "{message}"
+    );
+    assert!(
+        message.contains("--end 2026-06-28T15:14:58.750Z "),
+        "{message}"
     );
 }

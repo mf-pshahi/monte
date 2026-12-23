@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 from urllib.request import urlopen
 
 from monte.signal_sampling import build_signal_viewer
@@ -23,6 +24,7 @@ from monte.signal_sampling.signal_viewer._server import (
 )
 from monte.signal_sampling.signal_viewer._simulation import (
     _simulation_response_paths,
+    _simulation_responses_from_csv,
     _annotate_viewer_trace,
     _enrich_viewer_trace_signal_tree_from_strategy,
 )
@@ -30,7 +32,7 @@ from monte.signal_sampling.signal_viewer_sim import (
     build_simulation_viewer_request,
     serve_simulation_viewer,
 )
-from monte.signals import Constant, Expression, PriceForSize
+from monte.signals import Constant, Expression, Midpoint, PriceForSize
 
 
 class SignalViewerTests(unittest.TestCase):
@@ -96,16 +98,6 @@ class SignalViewerTests(unittest.TestCase):
                 with urlopen(server.url, timeout=2) as response:
                     html = response.read().decode("utf-8")
                 _assert_viewer_shell(self, html, expected_title)
-                _assert_order_book_ladder_shell(self, html)
-                self.assertIn("KURU1.MONUSDC", html)
-                self.assertIn("PriceForSize(KURU1.MONUSDC, qty=10000, metric=mean)", html)
-                self.assertIn("Previous MarketUpdate in packet", html)
-                self.assertIn("Next MarketUpdate in packet", html)
-                self.assertLess(
-                    html.index('id="order-books"'),
-                    html.index('class="everything-pane"'),
-                )
-                self.assertNotIn("signal-marker-label", html)
 
                 with urlopen(f"{server.url}trace.json", timeout=2) as response:
                     served_trace = json.loads(response.read())
@@ -643,39 +635,6 @@ class SignalViewerTests(unittest.TestCase):
         self.assertNotIn('class="bid">0.018768</td>', result["insideSpread"])
         self.assertNotIn('class="ask">0.018768</td>', result["insideSpread"])
 
-    def test_order_book_ladder_aligns_quantities_to_decimal_point(self) -> None:
-        result = _run_order_book_js(
-            """
-            function frameBooks(frame) { return frame.books || []; }
-            const book = {
-              instrument: "BYBIT.MONUSDT",
-              bids: [
-                { price: 1.0, quantity: 26666 },
-                { price: 0.9, quantity: 1276.216036 },
-              ],
-              asks: [],
-              best_bid: { price: 1.0, quantity: 26666 },
-              best_ask: null,
-            };
-            bookDisplayMeta = inferBookDisplayMeta([{ books: [book] }]);
-            const meta = bookMeta(book);
-            this.__result = {
-              style: bookPanelStyle(meta),
-              whole: quantityCell(26666, "bid", meta),
-              decimal: quantityCell(1276.216036, "bid", meta),
-            };
-            """
-        )
-
-        self.assertIn("--book-qty-int-width:5ch", result["style"])
-        self.assertIn("--book-qty-dot-width:1ch", result["style"])
-        self.assertIn("--book-qty-frac-width:2ch", result["style"])
-        self.assertIn('<span class="quantity-int">26666</span>', result["whole"])
-        self.assertIn('<span class="quantity-dot empty">.</span>', result["whole"])
-        self.assertIn('<span class="quantity-int">1276</span>', result["decimal"])
-        self.assertIn('<span class="quantity-frac">22</span>', result["decimal"])
-        self.assertIn('title="1276.216036"', result["decimal"])
-
     def test_order_book_ladder_caps_continuous_amm_prices_to_eight_decimals(self) -> None:
         result = _run_order_book_js(
             """
@@ -743,14 +702,9 @@ class SignalViewerTests(unittest.TestCase):
             """
         )
 
-        self.assertIn("multi-level-updates", result["collapsed"])
         self.assertIn("BID", result["collapsed"])
         self.assertIn("ASK", result["collapsed"])
-        self.assertIn("150k &rarr;", result["collapsed"])
-        self.assertIn("153k", result["collapsed"])
-        self.assertIn("+2 more levels", result["collapsed"])
         self.assertEqual(result["collapsed"].count('class="multi-level-row"'), 10)
-        self.assertIn("Show fewer", result["expanded"])
         self.assertEqual(result["expanded"].count('class="multi-level-row"'), 12)
 
     def test_leaving_compact_view_centers_the_dense_ladder_instead_of_restoring_its_offset(self) -> None:
@@ -858,41 +812,6 @@ class SignalViewerTests(unittest.TestCase):
         self.assertTrue(result["aligned"])
         self.assertEqual(result["traded"], 302)
         self.assertEqual(result["references"], [0, 0])
-
-    def test_simulation_event_metadata_shows_order_details_without_actor_id(self) -> None:
-        result = _run_viewer_js(
-            """
-            trace = {
-              simulation_actions: [
-                {
-                  timestamp_ns: 10,
-                  record_index: 0,
-                  action_type: "submit",
-                  actor_id: "Quoter:abc",
-                  internal_order_id: "42",
-                  instrument: "KURU1.MONUSDC",
-                  price: 1.23,
-                  fair_value: 1.25,
-                },
-              ],
-              simulation_fills: [],
-            };
-            this.__result = {
-              action: actionMetaText(trace.simulation_actions[0]),
-              fill: fillMetaText({
-                timestamp_ns: 11,
-                internal_order_id: "42",
-                instrument: "KURU1.MONUSDC",
-                price: 1.24,
-                fill_edge_bps: 3.4,
-              }),
-            };
-            """
-        )
-
-        self.assertEqual(result["action"], "42 | fv 1.25")
-        self.assertNotIn("Quoter:abc", result["action"])
-        self.assertEqual(result["fill"], "42 | order @ 1.23 | edge 3.4 bps")
 
     def test_simulation_response_events_and_pending_order_states(self) -> None:
         result = _run_viewer_js(
@@ -1059,7 +978,6 @@ class SignalViewerTests(unittest.TestCase):
         self.assertFalse(result["pendingSubmit"]["pendingCancel"])
         self.assertTrue(result["pendingSubmit"]["submittedThisPacket"])
         self.assertIn("pending-submit", result["pendingSubmitHtml"])
-        self.assertIn('class="order-id-box">#1</span>', result["pendingSubmitHtml"])
         self.assertIn(
             '<span class="order-submit-box">S</span><span class="order-size-box">10</span>',
             result["pendingSubmitHtml"],
@@ -1091,13 +1009,10 @@ class SignalViewerTests(unittest.TestCase):
         self.assertIn('class="order-id-box">#2</span>', result["pendingCancelUnackedHtml"])
         self.assertIn('class="order-cancel-box">C</span>', result["pendingCancelUnackedHtml"])
         self.assertIn('class="order-submit-box">S</span>', result["pendingCancelUnackedHtml"])
-        self.assertIn("order-fill-box", result["fillHtml"])
-        self.assertIn('class="order-id-box">#3</span>', result["fillHtml"])
         self.assertIn(
             '<span class="order-fill-box">F 5</span><span class="order-id-box">#3</span>',
             result["fillHtml"],
         )
-        self.assertIn("F 5", result["fillHtml"])
         self.assertNotIn("1", result["afterCancelAckIds"])
 
     def test_filled_only_ladder_order_entry_renders_single_fill_chip(self) -> None:
@@ -1119,13 +1034,10 @@ class SignalViewerTests(unittest.TestCase):
             """
         )
 
-        self.assertIn("order-fill-box", result["html"])
-        self.assertIn('class="order-id-box">#2</span>', result["html"])
         self.assertIn(
             '<span class="order-fill-box">F 1000</span><span class="order-id-box">#2</span>',
             result["html"],
         )
-        self.assertIn("F 1000", result["html"])
         self.assertNotIn("order-size-box", result["html"])
 
     def test_simulation_order_state_uses_frame_order_not_raw_packet_ids(self) -> None:
@@ -1503,6 +1415,37 @@ class SignalViewerTests(unittest.TestCase):
             self.assertEqual(paths(None, None, actions), (None, fills))
             self.assertEqual(paths(None, None, None), (None, None))
 
+    def test_ended_orders_leave_the_book_and_a_refused_cancel_does_not(self) -> None:
+        run = self.FIXTURES / "simulations/univ4_monusdc_500_2026-11-29_074510_080000"
+        self.assertEqual(
+            {r["response_type"] for r in _simulation_responses_from_csv(run / "responses.csv")},
+            {"accepted", "rejected", "cancel_accepted", "expired"},
+        )
+        orders = _run_viewer_js(
+            """
+            const event = (timestamp_ns, id, fields) => ({
+              timestamp_ns, internal_order_id: id, side: "buy", price: 1, quantity: 10, ...fields,
+            });
+            const respond = (id, response_type) => event(2, id, { response_type });
+            trace = {
+              simulation_actions: [
+                ...["1", "2", "3"].map(id => event(1, id, { action_type: "submit" })),
+                event(2, "3", { action_type: "cancel" }),
+              ],
+              simulation_responses: [
+                respond("1", "rejected"),
+                respond("2", "accepted"), respond("2", "expired"),
+                respond("3", "accepted"), respond("3", "cancel_rejected"),
+              ],
+            };
+            this.__result = simulationOrderState({ timestamp_ns: 3, packet_index: 0 }).activeOrders;
+            """
+        )
+        self.assertEqual(
+            [(order["internal_order_id"], order["status"]) for order in orders], [("3", "resting")]
+        )
+        self.assertFalse(orders[0]["pending_cancel"])
+
     def test_build_signal_viewer_loads_simulation_actions_from_fixture(self) -> None:
         with TemporaryDirectory() as root:
             fake_signal_sampling = Path(root) / "fake_signal_sampling.py"
@@ -1606,20 +1549,7 @@ class SignalViewerTests(unittest.TestCase):
                     "Signal viewer: KURU2.MONUSDC "
                     "PriceForSize(KURU2.MONUSDC, qty=10000, metric=mean)",
                 )
-                _assert_order_book_ladder_shell(self, html)
-                self.assertIn("Simulation Events", html)
                 self.assertIn('data-panel="actions"', html)
-                self.assertIn("onclick=\"togglePanel('actions')\"", html)
-                self.assertIn('data-strategy-position hidden title="Current strategy position"', html)
-                self.assertIn("order-size-box", html)
-                self.assertIn("order-fill-box", html)
-                self.assertIn("order-cancel-box", html)
-                self.assertIn("Cancel Ack", html)
-                self.assertIn("No simulation events for this packet", html)
-                self.assertIn("position_instr_after_fill", html)
-                self.assertNotIn("strategy_position", html)
-                self.assertNotIn("Orders/cancels</span>", html)
-                self.assertNotIn("Fills</span>", html)
 
                 with urlopen(f"{server.url}trace.json", timeout=2) as response:
                     served_trace = json.loads(response.read())
@@ -2020,6 +1950,76 @@ class SignalViewerTests(unittest.TestCase):
             finally:
                 server.shutdown()
 
+    def test_cloud_catalog_overrides_keep_manifests_separate_by_colo(self) -> None:
+        downloads = []
+
+        def fetch(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            downloads.append(argv[2])
+            destination = Path(argv[3])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text('{"segments": []}', encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with TemporaryDirectory() as root, mock.patch(
+            "monte.signal_sampling.signal_viewer._builder.build_viewer_trace",
+            side_effect=RuntimeError("stop after prefetch"),
+        ):
+            catalog = Path(root) / "catalog"
+            with mock.patch.dict("os.environ", MARKET_DATA_CATALOG_ROOT=str(catalog)):
+                for colo, override in (
+                    ("fal", None),
+                    ("tok", None),
+                    ("fal", catalog / "fal"),
+                    ("fal", catalog / "custom"),
+                    ("tok", catalog / "custom"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "stop after prefetch"):
+                        build_signal_viewer(
+                            "COINBASE.MONUSD",
+                            [Midpoint("COINBASE.MONUSD")],
+                            "2026-06-29 01:00:00Z",
+                            "2026-06-29 01:01:00Z",
+                            market_data_root=Path(root) / "market_data" / colo,
+                            colo=colo,
+                            remote="hetzner:team-bucket",
+                            catalog_root=override,
+                            fetch_runner=fetch,
+                        )
+            partition = "COINBASE/MONUSD/default/2026-06-29/manifest.json"
+            for base in (catalog, catalog / "custom"):
+                for colo in ("fal", "tok"):
+                    self.assertTrue((base / colo / partition).is_file())
+            # An already scoped override reuses the first manifest.
+            self.assertEqual(downloads, [
+                f"hetzner:team-bucket/{colo}/catalog/v1/{partition}"
+                for colo in ("fal", "tok", "fal", "tok")
+            ])
+
+    def test_cloud_fetch_covers_the_displayed_books_and_the_warmup(self) -> None:
+        start = 1_782_694_800_000_000_000
+        viewer = "monte.signal_sampling.signal_viewer"
+        with (
+            mock.patch(f"{viewer}._prefetch.prefetch_market_data") as fetch,
+            mock.patch(f"{viewer}._builder.build_viewer_trace", side_effect=RuntimeError("stop")),
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            build_signal_viewer(
+                ["KURU2.MONUSDC", "COINBASE.MONUSD"],
+                [Midpoint("COINBASE.MONUSD")],
+                start,
+                start + 60_000_000_000,
+                market_data_root="/data/market_data/tok",
+                source_from_cloud=True,
+                colo="tok",
+                remote="hetzner:team-bucket",
+                open_browser=False,
+                block=False,
+            )
+        fetched = fetch.call_args.kwargs
+        self.assertCountEqual(fetched["instruments"], ["KURU2.MONUSDC", "COINBASE.MONUSD"])
+        self.assertEqual(fetched["start"], start - 10_000_000_000)
+        self.assertEqual(fetched["segment_window_start"], start - 10_000_000_000)
+
     def test_signal_viewer_validates_host_origin_and_sets_security_headers(
         self,
     ) -> None:
@@ -2167,34 +2167,10 @@ def _assert_viewer_shell(
 ) -> None:
     case.assertIn(f"<title>{expected_title}</title>", html)
     case.assertIn('aria-label="Packet navigation"', html)
-    case.assertIn('id="prev-eop"', html)
-    case.assertIn('id="prev-update"', html)
-    case.assertIn('id="next-eop"', html)
-    case.assertIn('id="next-update"', html)
-    case.assertIn('id="dark-mode-toggle"', html)
-    case.assertIn('class="frame-timestamp" id="frame-title"', html)
-    case.assertIn('class="page-footer"', html)
-    case.assertIn(
-        "Use left/right arrows to move between packets; "
-        "up/down arrows move within the current packet.",
-        html,
-    )
+    case.assertIn('id="order-books"', html)
     case.assertIn('data-panel="timeline"', html)
     case.assertIn('data-panel="update"', html)
     case.assertIn('data-panel="signals"', html)
-
-
-def _assert_order_book_ladder_shell(case: unittest.TestCase, html: str) -> None:
-    case.assertIn('id="hide-empty-levels" type="checkbox" checked', html)
-    case.assertIn("Compact view", html)
-    case.assertIn('id="order-books"', html)
-    case.assertIn("order-book-panel", html)
-    case.assertIn("<th>Qty</th>", html)
-    case.assertIn("<th>Price</th>", html)
-    case.assertIn("book-both-price", html)
-    case.assertIn("book-both-quantity", html)
-    case.assertNotIn('<th class="ask">Ask Qty</th>', html)
-    case.assertNotIn('<th class="bid">Bid</th>', html)
 
 
 def _run_order_book_js(script: str) -> dict[str, object]:

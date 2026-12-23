@@ -431,6 +431,8 @@ reject/resubmit loop:
 | 6 for one actor and instrument, not counting expected rejects | 10 s | The strategy moves to `Stopped`. |
 | A run of one kind on one actor's side, with no submit on that side accepted since: 3 local check, 50 expected, 25 unexpected, or 10 unknown outcome | — | The strategy moves to `Stopped`. |
 
+- A submit refused locally during recovery (`reconnecting`) counts toward
+  both cooldowns and neither stop threshold.
 - The end of a side block runs a cycle that evaluates every Actor (trigger
   `submit_reject_cooldown`), so a quiet book does not leave the side
   unquoted.
@@ -464,14 +466,17 @@ safety condition:
   missed and the position is wrong: graceful shutdown (`fill_unconfirmed`).
 - Not counted: a cancel refused by the venue's rate limit (`rate_limited`);
   see [Rate Limits](#rate-limits).
+- Not counted: a cancel refused while the venue recovers its connection
+  (`reconnecting`). It is sent again every 250 ms, and the venue's submits
+  stay muted until the order ends.
 - LiveViewer's **CxlRej** column counts applied cancel rejects, batch
   rollbacks excepted; **Rej** counts rejected orders.
 
 ### Rate Limits
 
 A venue that refuses a request over its rate limit (`rate_limited`:
-HelloTrade's code 4029, Lighter's 429, or Hyperliquid's address budget and
-congestion limit) is backed off. The limit is a budget for the
+HelloTrade's codes 4029 and 4035, Lighter's 429, or Hyperliquid's address
+budget and congestion limit) is backed off. The limit is a budget for the
 whole account, so a refusal mutes the venue: both sides and every Actor on
 it, not just the order's side. Submits and cancels back off separately, so
 cancels can still go out while submits wait:

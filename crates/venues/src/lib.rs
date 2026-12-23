@@ -26,6 +26,9 @@ pub mod kuru;
 pub mod kuru2;
 pub mod lighter;
 mod live_session;
+#[cfg(test)]
+mod recovery_conformance;
+mod recovery;
 mod market_rest;
 pub mod okx;
 pub mod ondo;
