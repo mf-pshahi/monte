@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {MonteClmmExecutor} from "../MonteClmmExecutor.sol";
+import {MonteClmmExecutor, IPoolManager} from "../MonteClmmExecutor.sol";
 import {TestBase, Vm} from "./TestBase.sol";
 import {
     MockERC20,
@@ -19,6 +19,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
     address internal constant ATTACKER = address(0xB0B);
     address internal constant RECIPIENT = address(0xCAFE);
     uint160 internal constant INIT_SQRT = 79228162514264337593543950336; // 2^96
+    uint256 internal constant MAX_PAYMENT = uint128(type(int128).max);
 
     MockERC20 internal token0;
     MockERC20 internal token1;
@@ -395,7 +396,25 @@ contract MonteClmmExecutorUnitTest is TestBase {
         vm.stopPrank();
     }
 
-    function test_v4ReplaceLimit_netting_nativeMon_and_wideDeltas() public {
+    function test_v3ReplaceLimit_crossedOccupiedRangeRejectsWithoutBurn() public {
+        vm.startPrank(OWNER);
+        exec.v3PlaceLimit(address(v3Pool), -323400, -323320, 100, true, 1);
+        exec.v3PlaceLimit(address(v3Pool), -323300, -323220, 200, true, 2);
+        v3Pool.setSlot0(INIT_SQRT, -323230);
+        v3Pool.setRevertOnBurn(true);
+
+        vm.expectEmit(true, true, false, true, address(exec));
+        emit LimitRejected(v3Hash, 3, 1);
+        exec.v3ReplaceLimit(address(v3Pool), 1, 3, -323300, -323220, 150, true);
+        vm.stopPrank();
+
+        (,,,, bool parent) = exec.getOrder(v3Hash, 1);
+        (,,,, bool sibling) = exec.getOrder(v3Hash, 2);
+        (,,,, bool child) = exec.getOrder(v3Hash, 3);
+        assertTrue(parent && sibling && !child);
+    }
+
+    function test_v4ReplaceLimit_netting_nativeMon() public {
         vm.startPrank(OWNER);
 
         uint256 ethStart = address(exec).balance;
@@ -422,96 +441,149 @@ contract MonteClmmExecutorUnitTest is TestBase {
         exec.v4ReplaceLimit(v4NativeKey, 3, 4, -323180, -323080, 0.5 ether, false);
         assertEq(address(exec).balance, ethBefore + 1.0 ether, "net native take mismatch");
 
-        // Same-sign deltas exceeding int128.max net cleanly in int256 without overflow.
-        uint256 largeSupply = uint256(1) << 130;
-        token0.mint(address(pm), largeSupply);
-        token0.mint(address(exec), largeSupply);
-        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 10);
-
-        int128 halfPlus = (type(int128).max / 2) + 10;
-        uint256 t0Before = token0.balanceOf(address(exec));
-        pm.setNextRemoveOverride(halfPlus, 0, 0, 0, false);
-        pm.setNextModifyOverride(halfPlus, 0, 0, 0);
-        exec.v4ReplaceLimit(v4Erc20Key, 10, 11, -323300, -323220, 100, true);
-        assertEq(
-            token0.balanceOf(address(exec)),
-            t0Before + uint256(int256(halfPlus) * 2),
-            "wide positive v4ReplaceLimit take mismatch"
-        );
-
-        // Same-sign negative deltas below int128.min settle cleanly in int256.
-        t0Before = token0.balanceOf(address(exec));
-        pm.setNextRemoveOverride(-halfPlus, 0, 0, 0, false);
-        pm.setNextModifyOverride(-halfPlus, 0, 0, 0);
-        exec.v4ReplaceLimit(v4Erc20Key, 11, 12, -323300, -323220, 100, true);
-        assertEq(
-            token0.balanceOf(address(exec)),
-            t0Before - uint256(int256(halfPlus) * 2),
-            "wide negative v4ReplaceLimit settle mismatch"
-        );
-
-        // newD0 == type(int128).min succeeds without negation panic in _settleOrTake or LimitReplaced.
-        t0Before = token0.balanceOf(address(exec));
-        pm.setNextRemoveOverride(0, 0, 0, 0, false);
-        pm.setNextModifyOverride(type(int128).min, 0, 0, 0);
-        vm.expectEmit(true, true, true, true, address(exec));
-        emit LimitReplaced(v4Erc20Hash, 12, 13, -323300, -323220, 100, 0, 0, 0, 0, uint256(1) << 127, 0);
-        exec.v4ReplaceLimit(v4Erc20Key, 12, 13, -323300, -323220, 100, true);
-        assertEq(token0.balanceOf(address(exec)), t0Before - (uint256(1) << 127), "int128.min replace settle mismatch");
-
         vm.stopPrank();
     }
 
-    function test_v4CancelAll_wideCumulativeDeltas_and_int128MinNegation() public {
-        uint256 largeSupply = uint256(1) << 130;
-        token0.mint(address(pm), largeSupply);
-        token0.mint(address(exec), largeSupply);
-
+    function test_v4ReplaceLimit_zeroNetSkipsSettlement() public {
         vm.startPrank(OWNER);
+        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 1);
+        vm.expectCall(address(pm), abi.encodePacked(IPoolManager.take.selector), 0);
+        vm.expectCall(address(pm), abi.encodePacked(IPoolManager.sync.selector), 0);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.settle, ()), 0);
+        exec.v4ReplaceLimit(v4Erc20Key, 1, 2, -323400, -323320, 100, true);
+        vm.stopPrank();
+        (,,,, bool live) = exec.getOrder(v4Erc20Hash, 2);
+        assertTrue(live);
+    }
 
+    function test_v4ReplaceLimit_takeAtCap() public {
+        token0.mint(address(pm), MAX_PAYMENT);
+        vm.startPrank(OWNER);
+        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 1);
+        uint256 beforeBalance = token0.balanceOf(address(exec));
+        pm.setNextRemoveOverride(type(int128).max - 1, 0, 0, 0, false);
+        pm.setNextModifyOverride(1, 0, 0, 0);
+        vm.expectCall(address(pm), abi.encodePacked(IPoolManager.take.selector), 1);
+        exec.v4ReplaceLimit(v4Erc20Key, 1, 2, -323300, -323220, 100, true);
+        vm.stopPrank();
+        assertEq(token0.balanceOf(address(exec)), beforeBalance + MAX_PAYMENT);
+    }
+
+    function test_v4ReplaceLimit_wideTake() public {
+        token0.mint(address(pm), 2 * MAX_PAYMENT);
+        vm.startPrank(OWNER);
+        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 1);
+        uint256 beforeBalance = token0.balanceOf(address(exec));
+        pm.setNextRemoveOverride(type(int128).max, 0, 0, 0, false);
+        pm.setNextModifyOverride(type(int128).max, 0, 0, 0);
+        vm.expectCall(address(pm), abi.encodePacked(IPoolManager.take.selector), 2);
+        exec.v4ReplaceLimit(v4Erc20Key, 1, 2, -323300, -323220, 100, true);
+        vm.stopPrank();
+        assertEq(token0.balanceOf(address(exec)), beforeBalance + 2 * MAX_PAYMENT);
+    }
+
+    function test_v4ReplaceLimit_twoMinDeltasNeedThreePayments() public {
+        uint256 debt = 1 << 128;
+        token0.mint(address(exec), debt);
+        vm.startPrank(OWNER);
+        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 1);
+        uint256 beforeBalance = token0.balanceOf(address(exec));
+        pm.setNextRemoveOverride(type(int128).min, 0, 0, 0, false);
+        pm.setNextModifyOverride(type(int128).min, 0, 0, 0);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.sync, (address(token0))), 3);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.settle, ()), 3);
+        vm.expectEmit(true, true, true, true, address(exec));
+        emit LimitReplaced(v4Erc20Hash, 1, 2, -323300, -323220, 100, 0, 0, 0, 0, 1 << 127, 0);
+        exec.v4ReplaceLimit(v4Erc20Key, 1, 2, -323300, -323220, 100, true);
+        vm.stopPrank();
+        assertEq(token0.balanceOf(address(exec)), beforeBalance - debt);
+    }
+
+    function test_v4CancelAll_takeOneAboveCap() public {
+        uint256 credit = 1 << 127;
+        token0.mint(address(pm), credit);
+        vm.startPrank(OWNER);
         exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 1);
         exec.v4PlaceLimit(v4Erc20Key, -323400, -323320, 100, true, 2);
-
-        // Two valid int128 deltas summing past type(int128).max accumulate and take in int256.
-        int128 perOrder = (type(int128).max / 2) + 10;
-        uint256 t0Before = token0.balanceOf(address(exec));
-        pm.setNextRemoveOverride(perOrder, 0, 0, 0, true);
+        uint256 beforeBalance = token0.balanceOf(address(exec));
+        pm.setNextRemoveOverride(1 << 126, 0, 0, 0, true);
+        vm.expectCall(address(pm), abi.encodePacked(IPoolManager.take.selector), 2);
         exec.v4CancelAll(v4Erc20Key);
-        pm.clearOverrides();
-        assertEq(exec.activeOrderIds(v4Erc20Hash).length, 0, "v4CancelAll should drain all orders");
-        assertEq(
-            token0.balanceOf(address(exec)),
-            t0Before + uint256(int256(perOrder) * 2),
-            "v4CancelAll int256 take mismatch"
-        );
+        assertEq(exec.activeOrderIds(v4Erc20Hash).length, 0);
+        assertEq(token0.balanceOf(address(exec)), beforeBalance + credit);
 
         // Empty cancelAll is a clean no-op.
         exec.v4CancelAll(v4Erc20Key);
         exec.v3CancelAll(address(v3Pool));
-
-        // Negative cumulative sum below type(int128).min settles cleanly in int256.
-        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 3);
-        exec.v4PlaceLimit(v4Erc20Key, -323400, -323320, 100, true, 4);
-        t0Before = token0.balanceOf(address(exec));
-        pm.setNextRemoveOverride(-perOrder, 0, 0, 0, true);
-        exec.v4CancelAll(v4Erc20Key);
-        pm.clearOverrides();
-        assertEq(exec.activeOrderIds(v4Erc20Hash).length, 0);
-        assertEq(
-            token0.balanceOf(address(exec)),
-            t0Before - uint256(int256(perOrder) * 2),
-            "v4CancelAll int256 settle mismatch"
-        );
-
-        // v4PlaceLimit handles d0 == type(int128).min without negation panic.
-        t0Before = token0.balanceOf(address(exec));
-        pm.setNextModifyOverride(type(int128).min, 0, 0, 0);
-        vm.expectEmit(true, true, false, true, address(exec));
-        emit LimitPlaced(v4Erc20Hash, 5, -323300, -323220, 100, uint256(1) << 127, 0);
-        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 5);
-        assertEq(token0.balanceOf(address(exec)), t0Before - (uint256(1) << 127), "int128.min place settle mismatch");
-
         vm.stopPrank();
+    }
+
+    function test_v4CancelAll_wideDebtCurrency1() public {
+        uint256 debt = 3 * MAX_PAYMENT;
+        token1.mint(address(exec), debt);
+        vm.startPrank(OWNER);
+        for (uint64 id = 1; id <= 3; id++) {
+            exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, id);
+        }
+        uint256 beforeBalance = token1.balanceOf(address(exec));
+        pm.setNextRemoveOverride(0, -type(int128).max, 0, 0, true);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.sync, (address(token1))), 3);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.settle, ()), 3);
+        exec.v4CancelAll(v4Erc20Key);
+        vm.stopPrank();
+        assertEq(exec.activeOrderIds(v4Erc20Hash).length, 0);
+        assertEq(token1.balanceOf(address(exec)), beforeBalance - debt);
+    }
+
+    function test_v4PlaceLimit_payAtCap() public {
+        token0.mint(address(exec), MAX_PAYMENT);
+        uint256 beforeBalance = token0.balanceOf(address(exec));
+        pm.setNextModifyOverride(-type(int128).max, 0, 0, 0);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.settle, ()), 1);
+        vm.prank(OWNER);
+        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 1);
+        assertEq(token0.balanceOf(address(exec)), beforeBalance - MAX_PAYMENT);
+    }
+
+    function test_v4PlaceLimit_payOneAboveCap() public {
+        uint256 debt = 1 << 127;
+        token0.mint(address(exec), debt);
+        uint256 beforeBalance = token0.balanceOf(address(exec));
+        pm.setNextModifyOverride(type(int128).min, 0, 0, 0);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.sync, (address(token0))), 2);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.settle, ()), 2);
+        vm.expectEmit(true, true, false, true, address(exec));
+        emit LimitPlaced(v4Erc20Hash, 1, -323300, -323220, 100, debt, 0);
+        vm.prank(OWNER);
+        exec.v4PlaceLimit(v4Erc20Key, -323300, -323220, 100, true, 1);
+        assertEq(token0.balanceOf(address(exec)), beforeBalance - debt);
+    }
+
+    function test_v4Swap_wideNativePayment() public {
+        uint256 debt = 1 << 127;
+        vm.deal(address(exec), debt);
+        // An earlier token sync in the same transaction must not affect a MON payment.
+        pm.sync(address(token1));
+        pm.setNextSwapOverride(type(int128).min, 1, INIT_SQRT, -323210);
+        vm.expectCall(address(pm), abi.encodeCall(IPoolManager.settle, ()), 2);
+        vm.prank(OWNER);
+        exec.v4Swap(v4NativeKey, true, -int256(debt), 0, 1);
+        assertEq(address(exec).balance, 0);
+    }
+
+    function test_v4CancelAll_wideNativeTake() public {
+        uint256 credit = 1 << 127;
+        vm.deal(address(pm), credit);
+        vm.startPrank(OWNER);
+        exec.v4PlaceLimit(v4NativeKey, -323300, -323220, 100, true, 1);
+        exec.v4PlaceLimit(v4NativeKey, -323400, -323320, 100, true, 2);
+        uint256 beforeBalance = address(exec).balance;
+        pm.setNextRemoveOverride(1 << 126, 0, 0, 0, true);
+        vm.expectCall(address(pm), abi.encodePacked(IPoolManager.take.selector), 2);
+        exec.v4CancelAll(v4NativeKey);
+        vm.stopPrank();
+        assertEq(address(exec).balance, beforeBalance + credit);
+        assertEq(address(pm).balance, 0);
     }
 
     function test_cancelFeeClamping_v3AndV4_andNotLive() public {

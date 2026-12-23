@@ -238,7 +238,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...HEAD" -- contracts/ crates/venues/src/clmm/ .github/workflows/tests.yml)
           else
-            CHANGED=$(git diff --name-only HEAD~1..HEAD -- contracts/ crates/venues/src/clmm/ .github/workflows/tests.yml 2>/dev/null || echo "run")
+            CHANGED=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- contracts/ crates/venues/src/clmm/ .github/workflows/tests.yml 2>/dev/null || echo "run")
           fi
           if [ -n "$CHANGED" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -269,4 +269,5 @@ jobs:
           ~/.venv-halmos/bin/python -m pip install --quiet "halmos==0.2.6" "rich<14"
       - name: Halmos symbolic proofs
         if: steps.changes.outputs.run == 'true'
-        run: ~/.venv-halmos/bin/halmos --root contracts --contract MonteClmmExecutorSymbolic --no-status
+        # Symbolic wide-take cases need two iterations; the third proves termination.
+        run: ~/.venv-halmos/bin/halmos --root contracts --contract MonteClmmExecutorSymbolic --loop 3 --no-status

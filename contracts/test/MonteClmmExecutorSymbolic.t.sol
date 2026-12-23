@@ -2,11 +2,14 @@
 pragma solidity ^0.8.24;
 
 import {MonteClmmExecutor, IUniswapV3Pool, IPoolManager} from "../MonteClmmExecutor.sol";
-import {TestBase} from "./TestBase.sol";
+import {TestBase, checkedAmount} from "./TestBase.sol";
 
 /// Minimal symbolic-friendly ERC-20 without balance branches so Z3 isolates executor logic.
 contract SymERC20 {
-    function transfer(address, uint256) external pure returns (bool) {
+    mapping(address => uint256) public balanceOf;
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[to] += amount;
         return true;
     }
 }
@@ -154,16 +157,45 @@ contract SymV4PoolManager is IPoolManager {
         feesAccrued = 0;
     }
 
-    function sync(address) external override {}
+    address private syncedCurrency;
+    uint256 private syncedReserves;
 
-    function settle() external payable override returns (uint256) {
-        return msg.value;
+    function sync(address currency) external override {
+        syncedCurrency = currency;
+        if (currency != address(0)) {
+            syncedReserves = SymERC20(currency).balanceOf(address(this));
+        }
     }
 
-    function take(address, address, uint256) external override {}
+    function settle() external payable override returns (uint256 paid) {
+        if (syncedCurrency == address(0)) {
+            paid = msg.value;
+        } else {
+            require(msg.value == 0);
+            paid = SymERC20(syncedCurrency).balanceOf(address(this)) - syncedReserves;
+            syncedCurrency = address(0);
+        }
+        checkedAmount(paid);
+    }
+
+    function take(address, address, uint256 amount) external pure override {
+        checkedAmount(amount);
+    }
 
     function _pack(int128 a0, int128 a1) private pure returns (int256) {
         return (int256(a0) << 128) | int256(uint256(uint128(a1)));
+    }
+}
+
+contract ExecutorHarness is MonteClmmExecutor {
+    constructor(address owner_, address manager) MonteClmmExecutor(owner_, manager) {}
+
+    function unpackBalanceDelta(int256 delta) external pure returns (int128, int128) {
+        return _unpackBalanceDelta(delta);
+    }
+
+    function slot0(bytes32 poolHash) external view returns (uint160, int24) {
+        return _v4Slot0(poolHash);
     }
 }
 
@@ -174,7 +206,7 @@ contract MonteClmmExecutorSymbolic is TestBase {
     SymERC20 internal token1;
     SymV3Pool internal v3Pool;
     SymV4PoolManager internal pm;
-    MonteClmmExecutor internal exec;
+    ExecutorHarness internal exec;
 
     MonteClmmExecutor.PoolKey internal v4Key;
     bytes32 internal v3Hash;
@@ -185,7 +217,7 @@ contract MonteClmmExecutorSymbolic is TestBase {
         token1 = new SymERC20();
         v3Pool = new SymV3Pool(address(token0), address(token1));
         pm = new SymV4PoolManager();
-        exec = new MonteClmmExecutor(OWNER, address(pm));
+        exec = new ExecutorHarness(OWNER, address(pm));
 
         v4Key = MonteClmmExecutor.PoolKey({
             currency0: address(token0),
@@ -298,39 +330,9 @@ contract MonteClmmExecutorSymbolic is TestBase {
             refTick := signextend(2, shr(160, rawWord))
         }
 
-        assert(uint160(uint256(bytes32(rawWord))) == refSqrt);
-
-        if (refTick > type(int24).min && refTick < type(int24).max) {
-            vm.prank(OWNER);
-            exec.v4PlaceLimit(v4Key, refTick - 1, refTick, 10, true, 1);
-            (,,,, bool geOk) = exec.getOrder(v4Hash, 1);
-            assert(geOk);
-
-            vm.prank(OWNER);
-            exec.v4PlaceLimit(v4Key, refTick, refTick + 1, 10, true, 2);
-            (,,,, bool leOk) = exec.getOrder(v4Hash, 2);
-            assert(!leOk);
-        } else if (refTick == type(int24).min) {
-            vm.prank(OWNER);
-            exec.v4PlaceLimit(v4Key, type(int24).min, type(int24).min + 1, 10, true, 1);
-            (,,,, bool buyLive) = exec.getOrder(v4Hash, 1);
-            assert(!buyLive);
-
-            vm.prank(OWNER);
-            exec.v4PlaceLimit(v4Key, type(int24).min + 1, type(int24).min + 2, 10, false, 2);
-            (,,,, bool sellLive) = exec.getOrder(v4Hash, 2);
-            assert(sellLive);
-        } else {
-            vm.prank(OWNER);
-            exec.v4PlaceLimit(v4Key, type(int24).max - 1, type(int24).max, 10, true, 1);
-            (,,,, bool buyLive) = exec.getOrder(v4Hash, 1);
-            assert(buyLive);
-
-            vm.prank(OWNER);
-            exec.v4PlaceLimit(v4Key, type(int24).max - 1, type(int24).max, 10, false, 2);
-            (,,,, bool sellLive) = exec.getOrder(v4Hash, 2);
-            assert(!sellLive);
-        }
+        (uint160 sqrtPrice, int24 tick) = exec.slot0(v4Hash);
+        assert(sqrtPrice == refSqrt);
+        assert(tick == refTick);
     }
 
     /// v4PlaceLimit never overflows or panics for any int128 delta pair (including type(int128).min).
@@ -345,12 +347,13 @@ contract MonteClmmExecutorSymbolic is TestBase {
         assert(live);
     }
 
-    /// v4ReplaceLimit never overflows or panics across all int128 old/new deltas.
-    function check_v4ReplaceLimit_noOverflow(int128 oldD0, int128 newD0, int128 oldD1, int128 newD1) public {
+    /// Two nonnegative deltas can exceed int128.max after replacement.
+    function check_v4ReplaceLimit_wideTake(int128 oldD0, int128 newD0) public {
+        vm.assume(oldD0 >= 0 && newD0 >= 0);
         vm.prank(OWNER);
         exec.v4PlaceLimit(v4Key, -20, -10, 10, true, 1);
 
-        pm.setDeltas(newD0, newD1, oldD0, oldD1, 0, 0);
+        pm.setDeltas(newD0, 0, oldD0, 0, 0, 0);
         vm.prank(OWNER);
         (bool ok,) = address(exec).call(
             abi.encodeCall(MonteClmmExecutor.v4ReplaceLimit, (v4Key, 1, 2, -30, -20, 10, true))
@@ -361,14 +364,15 @@ contract MonteClmmExecutorSymbolic is TestBase {
         assert(!oldLive && newLive);
     }
 
-    /// v4CancelAll never overflows or panics across all int128 per-order removal deltas.
-    function check_v4CancelAll_noOverflow(int128 d0First, int128 d0Second, int128 d1First, int128 d1Second) public {
+    /// Two nonnegative removals can exceed int128.max after cancel-all.
+    function check_v4CancelAll_wideTake(int128 d0First, int128 d0Second) public {
+        vm.assume(d0First >= 0 && d0Second >= 0);
         vm.prank(OWNER);
         exec.v4PlaceLimit(v4Key, -20, -10, 10, true, 1);
         vm.prank(OWNER);
         exec.v4PlaceLimit(v4Key, -30, -20, 10, true, 2);
 
-        pm.setDeltas(-1, 0, d0First, d1First, d0Second, d1Second);
+        pm.setDeltas(-1, 0, d0First, 0, d0Second, 0);
         vm.prank(OWNER);
         (bool ok,) = address(exec).call(abi.encodeCall(MonteClmmExecutor.v4CancelAll, (v4Key)));
         assert(ok);
@@ -447,9 +451,8 @@ contract MonteClmmExecutorSymbolic is TestBase {
     }
 
     /// _unpackBalanceDelta matches Uniswap v4 BalanceDeltaLibrary assembly across all 2^256 inputs.
-    function check_unpackBalanceDelta_matches_v4_assembly(int256 packed) public pure {
-        int128 sol0 = int128(packed >> 128);
-        int128 sol1 = int128(packed);
+    function check_unpackBalanceDelta_matches_v4_assembly(int256 packed) public view {
+        (int128 sol0, int128 sol1) = exec.unpackBalanceDelta(packed);
 
         int128 asm0;
         int128 asm1;

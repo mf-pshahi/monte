@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+error SafeCastOverflow();
+
+/// PoolManager converts each unsigned take or payment to int128 before accounting.
+function checkedAmount(uint256 amount) pure returns (int128) {
+    if (amount >= 1 << 127) revert SafeCastOverflow();
+    return int128(int256(amount));
+}
+
 interface Vm {
     struct Log {
         bytes32[] topics;
@@ -13,6 +21,7 @@ interface Vm {
     function stopPrank() external;
     function deal(address account, uint256 newBalance) external;
     function assume(bool condition) external pure;
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
     function expectRevert() external;
     function expectRevert(bytes4 revertData) external;
     function expectRevert(bytes calldata revertData) external;

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {MonteClmmExecutor, IUniswapV3Pool, IPoolManager} from "../MonteClmmExecutor.sol";
+import {checkedAmount} from "./TestBase.sol";
 
 contract MockERC20 {
     string public symbol;
@@ -455,14 +456,6 @@ contract MockV4PoolManager is IPoolManager {
         stickyRemoveOverride = sticky;
     }
 
-    function clearOverrides() external {
-        overrideNextModify = false;
-        overrideNextRemove = false;
-        stickyRemoveOverride = false;
-        overrideNextSwap = false;
-        reenterUnlockOnSwap = false;
-    }
-
     function setNextSwapOverride(int128 d0, int128 d1, uint160 postSqrt, int24 postTick) external {
         overrideNextSwap = true;
         overrideSwapD0 = d0;
@@ -619,31 +612,29 @@ contract MockV4PoolManager is IPoolManager {
         feesAccrued = _packBalanceDelta(f0, f1);
     }
 
+    // PoolManager allows sync before unlock. Native sync resets the reserve currency.
     function sync(address currency) external override {
-        require(unlocked, "LOCKED");
         syncedCurrency = currency;
-        syncedReserves = currency == address(0) ? address(this).balance : _balanceOf(currency);
+        if (currency != address(0)) syncedReserves = _balanceOf(currency);
     }
 
     function settle() external payable override returns (uint256 paid) {
         require(unlocked, "LOCKED");
-        if (msg.value > 0) {
+        address currency = syncedCurrency;
+        if (currency == address(0)) {
             paid = msg.value;
-            _accountDelta(address(0), int256(paid));
         } else {
-            address currency = syncedCurrency;
-            uint256 current = _balanceOf(currency);
-            require(current >= syncedReserves, "SETTLE_UNDERFLOW");
-            paid = current - syncedReserves;
+            require(msg.value == 0, "NONZERO_NATIVE_VALUE");
+            paid = _balanceOf(currency) - syncedReserves;
             syncedCurrency = address(0);
             syncedReserves = 0;
-            _accountDelta(currency, int256(paid));
         }
+        _accountDelta(currency, checkedAmount(paid));
     }
 
     function take(address currency, address to, uint256 amount) external override {
         require(unlocked, "LOCKED");
-        _accountDelta(currency, -int256(amount));
+        _accountDelta(currency, -checkedAmount(amount));
         if (currency == address(0)) {
             (bool ok,) = to.call{value: amount}("");
             require(ok, "PM_NATIVE_TAKE_FAIL");
@@ -693,7 +684,7 @@ contract MockV4PoolManager is IPoolManager {
         lpFee = uint24(u >> 208);
     }
 
-    function _accountDelta(address currency, int256 delta) private {
+    function _accountDelta(address currency, int128 delta) private {
         if (delta == 0) return;
         if (!_isTouched[currency]) {
             _isTouched[currency] = true;

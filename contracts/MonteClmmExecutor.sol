@@ -289,15 +289,16 @@ contract MonteClmmExecutor {
             return;
         }
         _validateNewOrder(poolHash, newTickLower, newTickUpper, newLiquidity, newCloid);
-        bytes32 oldRangeKey = _rangeKey(oldOrder.tickLower, oldOrder.tickUpper);
-        bytes32 newRangeKey = _rangeKey(newTickLower, newTickUpper);
-        if (newRangeKey != oldRangeKey && _v3RangeOccupied[poolHash][newRangeKey]) {
-            revert DuplicateTickRange();
-        }
         (, int24 currentTick,,,,,) = IUniswapV3Pool(pool).slot0();
         if (!_isPostOnly(currentTick, newTickLower, newTickUpper, isBuy)) {
             emit LimitRejected(poolHash, newCloid, REJECT_POST_ONLY_WOULD_CROSS);
             return;
+        }
+
+        bytes32 oldRangeKey = _rangeKey(oldOrder.tickLower, oldOrder.tickUpper);
+        bytes32 newRangeKey = _rangeKey(newTickLower, newTickUpper);
+        if (newRangeKey != oldRangeKey && _v3RangeOccupied[poolHash][newRangeKey]) {
+            revert DuplicateTickRange();
         }
 
         (uint256 oldA0, uint256 oldA1, uint256 oldF0, uint256 oldF1) =
@@ -649,7 +650,7 @@ contract MonteClmmExecutor {
         a1 = total1 - f1;
     }
 
-    function _v4Slot0(bytes32 poolHash) private view returns (uint160 sqrtPriceX96, int24 tick) {
+    function _v4Slot0(bytes32 poolHash) internal view returns (uint160 sqrtPriceX96, int24 tick) {
         // StateLibrary.POOLS_SLOT == 6
         bytes32 slot = keccak256(abi.encode(poolHash, uint256(6)));
         bytes32 word = IPoolManager(v4PoolManager).extsload(slot);
@@ -657,22 +658,31 @@ contract MonteClmmExecutor {
         tick = int24(int256(uint256(word) >> 160));
     }
 
+    // PoolManager nets in int256 but casts each take and payment to int128.
+    uint256 private constant MAX_SETTLEMENT = uint128(type(int128).max);
+
     function _settleOrTake(address currency, int256 delta) private {
-        if (delta < 0) {
-            uint256 owed = uint256(-delta);
-            if (currency == address(0)) {
-                IPoolManager(v4PoolManager).settle{value: owed}();
+        IPoolManager manager = IPoolManager(v4PoolManager);
+        uint256 remaining = uint256(delta < 0 ? -delta : delta);
+        while (remaining > 0) {
+            uint256 amount = remaining > MAX_SETTLEMENT ? MAX_SETTLEMENT : remaining;
+            if (delta > 0) {
+                manager.take(currency, address(this), amount);
             } else {
-                IPoolManager(v4PoolManager).sync(currency);
-                _safeTransfer(currency, v4PoolManager, owed);
-                IPoolManager(v4PoolManager).settle();
+                // Each payment needs a fresh reserve snapshot. Native sync clears any prior token.
+                manager.sync(currency);
+                if (currency == address(0)) {
+                    manager.settle{value: amount}();
+                } else {
+                    _safeTransfer(currency, v4PoolManager, amount);
+                    manager.settle();
+                }
             }
-        } else if (delta > 0) {
-            IPoolManager(v4PoolManager).take(currency, address(this), uint256(delta));
+            remaining -= amount;
         }
     }
 
-    function _unpackBalanceDelta(int256 delta) private pure returns (int128 amount0, int128 amount1) {
+    function _unpackBalanceDelta(int256 delta) internal pure returns (int128 amount0, int128 amount1) {
         amount0 = int128(delta >> 128);
         amount1 = int128(delta);
     }
