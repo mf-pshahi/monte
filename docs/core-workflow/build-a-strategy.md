@@ -40,6 +40,7 @@ Concepts: [Strategies](../concepts/strategies/README.md),
 - [Workflow](#workflow)
 - [Configure Actors and Strategy](#configure-actors-and-strategy)
 - [Run A Strategy Simulation](#run-a-strategy-simulation)
+- [Funding in perpetual simulations](#funding-in-perpetual-simulations)
 - [Compare Parameterizations](#compare-parameterizations)
 - [Outputs](#outputs)
 - [Validation](#validation)
@@ -232,6 +233,67 @@ print(states)
 The full rules: [Execution And Simulator Semantics](../concepts/execution-and-simulator-semantics.md)
 and the [Simulator Fill Model](../concepts/simulator-fill-model/README.md).
 
+### Funding in perpetual simulations
+
+Funding is off by default. Set `include_funding=True` on a
+`StrategySimulation` or `StrategySimulationBatch`. For example, given an
+existing perpetual batch and a configured remote research client, run
+
+```python
+from dataclasses import replace
+
+batch = replace(batch, include_funding=True)
+result = client.run_simulation_batch(batch)
+for name, summary in result.summary["strategies"].items():
+    print(name, summary["pnl"], summary["funding_quote"])
+```
+
+The signed `funding_quote` is already included in `pnl` and `closed_usd`.
+Adding it again would double-count funding.
+
+1. **Collection runs ahead of research.** Once deployed, the hourly
+   [collector](../operations/data-backfill/README.md#collection) saves settled
+   rates for registered perpetuals in the shared `univ` archive. Simulations
+   never contact exchanges.
+2. **Prefetch uses the trading window.** The remote client requests only the
+   UTC days overlapping `[start_ns, end_ns)` for simulated perpetuals and
+   nonzero perpetual starting positions across all cases, including static
+   hedges. Spot legs, reference feeds and warmup add no requests. The client
+   reuses cached daily files, though it can refresh their manifests. If the
+   window includes today, it also refreshes those instruments' rolling snapshots.
+3. **Replay checks coverage before trading.** Unsupported perpetuals and
+   missing coverage stop the run. A verified window with zero settlements
+   is valid. At each settlement, the simulator uses each case's position to
+   calculate the [payment](../operations/data-backfill/README.md#perpetual-funding)
+   and checks drawdown, even between market data packets.
+
+For example, extending a cached seven-day run by one completed UTC day
+requires just one more daily file per perpetual. If today's snapshot ends
+at 10:05 UTC, a run through 10:30 must wait for a later sync. After midnight
+UTC, replay requires the finalized file for the previous day.
+
+Locally, `batch.run(repo)` checks the cache first. With
+[object storage configured](../operations/data-backfill/README.md#coverage),
+the Python wrapper fetches on a coverage failure and retries once. The Rust
+CLI reads local files only.
+
+#### Reuse funding across a remote sweep
+
+If the books are already on the research host, `prefetch=False` skips book
+downloads and leaves funding prefetch enabled. For repeated runs over the
+same instruments and window, fetch and validate funding once, then skip both
+downloads on each run.
+
+```python
+client.prefetch_funding(batch)
+result = client.run_simulation_batch(batch, prefetch=False, prefetch_funding=False)
+```
+
+`client.prefetch_funding` uses `target/release/funding_sync` on the research
+host. Pass `binary=` to override its path. Replay still checks coverage on
+every run. To stage funding alongside book quality checks, use
+[`--funding-spec`](../market-data-quality.md#stage-funding-for-a-simulation).
+
 ## Compare Parameterizations
 
 Use `StrategySimulationBatch` to replay several Strategies over the same
@@ -298,8 +360,8 @@ print(batch_result.summary["strategies"])
 `simulation.run(...)` returns a `SimulationResult`:
 
 - `summary`: parsed summary JSON with aggregate counts, PnL, and
-  per-instrument stats. Single-case top-level fields are `pnl`, `closed_usd`
-  (realized cash flow in quote currency from fills, excluding unrealized
+  per-instrument stats. Single-case top-level fields are `num_actions`, `pnl`, `closed_usd`
+  (cash flow in quote currency including any funding, excluding unrealized
   open-position value), and `instr_stats`; a batch summary maps each case name
   to its summary under `strategies`.
 - `summary_json`: the path of the same summary on disk, `summary.json` in the
@@ -319,7 +381,14 @@ earlier run behind; other files there are kept.
 
 - `actions_csv`: Strategy submits, cancels, modifies, and IOC submits with
   decision context, including `position_instr`, the instrument position at the
-  action.
+  action. For packet-driven actions, `trigger_exchange` and `trigger_instrument`
+  identify the feed that drove the decision, which can differ from the traded
+  instrument. External archives also supply `trigger_channel`,
+  `trigger_publisher_session_id`, `trigger_publisher_sequence` and
+  `trigger_source_sequence` when recorded. Use the same
+  [packet identifiers as live actions](../operations/live-strategies.md)
+  to compare decisions. Native archives lack the publisher envelope.
+  Unavailable fields and triggers for actions without a packet stay blank.
 - `responses_csv`: simulated `accepted`, `rejected`, `cancel_accepted`,
   `cancel_rejected`, and `expired` rows: every response but fills.
 - `fills_csv`: `fill` rows, with the same columns as `responses_csv`,

@@ -132,6 +132,10 @@ pub struct MarketUpdateHeader {
     /// and matching Kraken Futures prints to level changes. `None` on chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub venue_timestamp_ns: Option<Timestamp>,
+    /// Original Pendle curve time when live delivery or replay restamps
+    /// the update. This clock prices the book but never schedules orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_timestamp_ns: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +158,7 @@ impl MarketUpdateHeader {
             source_event_type,
             source_received_timestamp_ns: None,
             venue_timestamp_ns: None,
+            curve_timestamp_ns: None,
             writer_sequence: None,
             source_sequence: None,
             source_message_id: None,
@@ -232,6 +237,16 @@ pub enum PublicTradeUpdate {
 }
 
 impl PublicTradeUpdate {
+    /// Off-book prints still reach trade signals, but cannot consume visible
+    /// liquidity or fill simulated orders. Older archives may lack flags.
+    pub fn is_book_trade(&self) -> bool {
+        match self {
+            Self::KalshiBlock(_) => false,
+            Self::Bybit(t) => t.block_trade != Some(true) && t.rpi != Some(true),
+            _ => true,
+        }
+    }
+
     pub fn trade_update(&self) -> &TradeUpdate {
         match self {
             Self::TradeUpdate(update) | Self::KalshiBlock(update) => update,
@@ -808,6 +823,17 @@ impl MarketDataUpdate {
     /// if it had been built at `timestamp_ns`. Used to move an on-chain update
     /// from its block time to the time the recorder received the block.
     pub fn set_timestamp(&mut self, timestamp_ns: Timestamp) {
+        if self.header.source_exchange == SourceExchange::Pendle
+            && timestamp_ns != self.header.timestamp_ns
+            && matches!(
+                self.payload,
+                MarketDataUpdatePayload::Snapshot(_) | MarketDataUpdatePayload::Level(_)
+            )
+        {
+            self.header
+                .curve_timestamp_ns
+                .get_or_insert(self.header.timestamp_ns);
+        }
         self.header.timestamp_ns = timestamp_ns;
         let order = |update: &mut OrderBookUpdate| update.book_update.timestamp = timestamp_ns;
         match &mut self.payload {
@@ -1047,6 +1073,9 @@ impl MarketDataUpdate {
 /// processing exactly once per packet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketDataPacket {
+    /// Present for replay of archived envelopes. Native archives may only
+    /// establish the instrument, which is already on the updates.
+    pub archived_trigger: Option<std::sync::Arc<monte_core::MarketDataTrigger>>,
     updates: Vec<MarketDataUpdate>,
 }
 
@@ -1062,12 +1091,16 @@ impl MarketDataPacket {
             updates.iter().all(|update| update.timestamp() == timestamp),
             "MarketDataPacket updates must share a timestamp"
         );
-        Self { updates }
+        Self {
+            updates,
+            archived_trigger: None,
+        }
     }
 
     pub fn single(update: MarketDataUpdate) -> Self {
         Self {
             updates: vec![update],
+            archived_trigger: None,
         }
     }
 
@@ -1106,6 +1139,19 @@ impl MarketDataPacket {
 
     pub fn updates(&self) -> &[MarketDataUpdate] {
         &self.updates
+    }
+
+    /// Transform updates in place without losing the archived envelope.
+    pub fn map_updates(mut self, mut apply: impl FnMut(&mut MarketDataUpdate)) -> Self {
+        for update in &mut self.updates {
+            apply(update);
+        }
+        assert!(
+            self.updates
+                .iter()
+                .all(|u| u.timestamp() == self.timestamp())
+        );
+        self
     }
 
     pub fn into_updates(self) -> Vec<MarketDataUpdate> {

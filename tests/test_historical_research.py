@@ -349,6 +349,7 @@ class HistoricalResearchTests(unittest.TestCase):
             self.assertIn("--catalog-root /data/monte-catalog/tok", prefetch_run)
             self.assertIn("--remote hetzner:your-bucket-name --colo tok", prefetch_run)
             self.assertIn("RCLONE_CONFIG=/etc/monte/rclone.conf", prefetch_run)
+            self.assertNotIn("--require-end-coverage", prefetch_run)
             self.assertIn("--instrument COINBASE.MONUSD", prefetch_run)
             remote_run = next(command for command in ssh_commands if "target/release/signal_sampling" in command)
             self.assertNotIn("scripts/signal_sampling/historical_research.py prefetch", remote_run)
@@ -453,7 +454,7 @@ class HistoricalResearchTests(unittest.TestCase):
                     shard_name = Path(argv[-1]).name
                     rows_by_shard = {
                         "shard-0000.csv": "timestamp,mid\n0,10\n3000000000,13\n4000000000,14\n",
-                        "shard-0001.csv": "timestamp,mid\n4000000000,24\n7000000000,27\n8000000000,28\n",
+                        "shard-0001.csv": "timestamp,mid\n3999999999,23\n4000000000,24\n7000000000,27\n8000000000,28\n",
                         "shard-0002.csv": "timestamp,mid\n8000000000,38\n9000000000,39\n10000000000,40\n",
                     }
                     Path(argv[-1]).write_text(rows_by_shard[shard_name], encoding="utf-8")
@@ -498,13 +499,13 @@ class HistoricalResearchTests(unittest.TestCase):
                     (
                         "coinbase_demo_shard_0001",
                         2_000_000_000,
-                        4_000_000_000,
+                        3_999_999_999,
                         9_000_000_000,
                     ),
                     (
                         "coinbase_demo_shard_0002",
                         6_000_000_000,
-                        8_000_000_000,
+                        7_999_999_999,
                         10_000_000_000,
                     ),
                 ],
@@ -899,6 +900,7 @@ class HistoricalResearchTests(unittest.TestCase):
                 for command in ssh_commands
                 if "scripts/signal_sampling/historical_research.py prefetch" in command
             )
+            self.assertIn("--require-end-coverage", prefetch_run)
             self.assertIn("--instrument KURU1.MONUSDC", prefetch_run)
             self.assertIn("--instrument COINBASE.MONUSD", prefetch_run)
             remote_run = next(
@@ -917,6 +919,34 @@ class HistoricalResearchTests(unittest.TestCase):
             self.assertIn("summary.json", remote_run)
             self.assertIn("fills.csv states.csv summary.json", remote_run)
             self.assertIn("tar -czf", remote_run)
+
+    def test_simulation_prefetch_covers_the_receive_lookahead(self) -> None:
+        client = RemoteHistoricalResearchClient(
+            RemoteHistoricalResearchConfig(
+                host="hetzner",
+                repo_path="/srv/monte",
+                colo="fal",
+                remote="hetzner:your-bucket-name",
+            )
+        )
+        end_ns = 1782018300000000000
+        for simulators, lookahead_ms in (
+            ({"simulator": {"fill_delta_vs_md_ms": -50}}, 50),
+            ({"simulators": [{"fill_delta_vs_md_ms": -20}, {"fill_delta_vs_md_ms": -50}, {}]}, 50),
+            ({"simulator": {"fill_delta_vs_md_ms": 20}}, 0),
+        ):
+            with self.subTest(simulators=simulators):
+                commands: list[list[str]] = []
+                client._prefetch_simulation(
+                    {"start_ns": end_ns - 10**9, "end_ns": end_ns, **simulators},
+                    ["KURU1.MONUSDC"],
+                    True,
+                    False,
+                    "default",
+                    True,
+                    commands.append,
+                )
+                self.assertIn(f"--end {end_ns + lookahead_ms * 1_000_000} ", commands[0][-1])
 
     def test_remote_simulation_batch_runs_on_host_and_copies_archive_back(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -1117,6 +1147,7 @@ class HistoricalResearchTests(unittest.TestCase):
                 for command in ssh_commands
                 if "strategy_simulation" in command
             )
+            self.assertTrue(any("--require-end-coverage" in cmd for cmd in ssh_commands))
             self.assertIn("edge_1", remote_run)
             self.assertIn("edge_2", remote_run)
             self.assertIn("summary.json", remote_run)

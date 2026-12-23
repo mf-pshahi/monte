@@ -303,6 +303,7 @@ const config = withMermaid({
         collapsed: true,
         items: [
           { text: "Historical Candle Replay", link: "/core-workflow/candle-replay" },
+          { text: "Validate Offline Market Data", link: "/market-data-quality" },
           { text: "Sample Signals", link: "/core-workflow/signal-sampling" },
           { text: "Signal Viewer", link: "/core-workflow/signal-viewer" },
           { text: "Fit a Model", link: "/core-workflow/fitting-a-model" },
@@ -348,6 +349,11 @@ const config = withMermaid({
                 text: "TradePacketAccumulatorImpulse",
                 link: "/signals/trade-packet-accumulator-impulse",
               },
+              {
+                text: "AggressorTradeImpulse",
+                link: "/signals/aggressor-trade-impulse",
+              },
+              { text: "TradeImpactImpulse", link: "/signals/trade-impact-impulse" },
               { text: "CandleField", link: "/signals/candle-field" },
               { text: "BlockchainAttr", link: "/signals/blockchain-attr" },
               { text: "ExternalScalar", link: "/signals/external-scalar" },
@@ -363,6 +369,7 @@ const config = withMermaid({
               { text: "TimeToExpiry", link: "/signals/time-to-expiry" },
               { text: "Hold", link: "/signals/hold" },
               { text: "PreviousPacket", link: "/signals/previous-packet" },
+              { text: "TimeLag", link: "/signals/time-lag" },
               { text: "Accumulator", link: "/signals/accumulator" },
               { text: "Aggregate", link: "/signals/aggregate" },
             ],

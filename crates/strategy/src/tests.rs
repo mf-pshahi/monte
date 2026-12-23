@@ -1096,7 +1096,7 @@ fn engine_stops_reduce_position_after_its_reducing_fill() {
     seed_feeds(&mut engine);
     for (timestamp, instrument, side, price) in [
         (1, "REF.MONUSDC", Side::Buy, 99.0),
-        (2, "REF.MONUSDC", Side::Sell, 101.0),
+        (2, "REF.MONUSDC", Side::Buy, 100.0),
         (3, "KURU1.MONUSDC", Side::Buy, 99.0),
         (4, "KURU1.MONUSDC", Side::Sell, 101.0),
     ] {
@@ -1107,10 +1107,11 @@ fn engine_stops_reduce_position_after_its_reducing_fill() {
             )
             .unwrap();
     }
+    // Complete the reference book last so the first quotes see both traded sides.
     let quote_cycle = engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(5, Side::Buy, 100.0, 99.0, 10_000.0),
+            BookUpdate::new(5, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
 
@@ -1234,6 +1235,121 @@ fn runtime_blocks_sell_intents_that_would_exceed_max_short_position() {
             .collect_actor_intents(fair_value(100.0, true), &books)
             .is_empty()
     );
+}
+
+#[test]
+fn blocked_submit_then_cancel_reprice_cancels_all_stale_sells() {
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    for (collar, sell_count) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+        if !collar {
+            state = state.with_max_short_position(1000.0 * (sell_count - 1) as f64);
+        }
+        let mut runtime = StrategyRuntime::new(state);
+        if collar {
+            runtime = runtime.with_max_order_price_deviation_bps(instrument.clone(), 100.0);
+        }
+        runtime.set_position_for_instrument(instrument.clone(), 1000.0);
+        let quoter = Quoter::with_price_change_mode(
+            ActorParams::new(
+                "Quoter:q1",
+                instrument.clone(),
+                1000.0,
+                monte_actors::IterationLimits::quoter(50.0, 100.0, 0.0),
+                2.0,
+                0.5,
+                0.25,
+            ),
+            0.5,
+            monte_actors::QuoterPriceChangeMode::SubmitThenCancel,
+        );
+        assert!(!monte_actors::Actor::cancel_side_on_blocked_submit(
+            &quoter.clone().with_levels(3, None)
+        ));
+        runtime.add_actor(ActorSlot::new(
+            Box::new(quoter),
+            "Midpoint:fair",
+            instrument.clone(),
+            0.01,
+        ));
+        let mut manager = OrderManager::new("Strategy:test");
+        let actor_id = ActorId::from("Quoter:q1");
+        let mut sell_ids = Vec::new();
+        // Keep a bid on the book to check that the fallback is side-specific.
+        for i in 0..=sell_count {
+            let side = if i == 0 { Side::Buy } else { Side::Sell };
+            let requests = manager
+                .apply_intents(
+                    [OrderIntent::SubmitLimit {
+                        actor_id: actor_id.clone(),
+                        instrument: instrument.clone(),
+                        side,
+                        price: 99.0 + i as f64,
+                        quantity: 1000.0,
+                        post_only: true,
+                    }],
+                    10 + i,
+                )
+                .unwrap();
+            let id = requests[0].internal_order_id().clone();
+            manager
+                .apply_order_event(OrderEvent::Accepted {
+                    timestamp: 10 + i,
+                    internal_order_id: id.clone(),
+                    venue_order_id: VenueOrderId::from(format!("v-{i}")),
+                    transaction_hash: None,
+                })
+                .unwrap();
+            if side == Side::Sell {
+                sell_ids.push(id);
+            }
+        }
+        if sell_count == 2 {
+            // The replacement rested but the venue refused to cancel its predecessor.
+            manager
+                .apply_intents(
+                    [OrderIntent::CancelOrder {
+                        actor_id: actor_id.clone(),
+                        instrument: instrument.clone(),
+                        internal_order_id: sell_ids[0].clone(),
+                    }],
+                    13,
+                )
+                .unwrap();
+            manager
+                .apply_order_event(OrderEvent::CancelRejected {
+                    timestamp: 14,
+                    internal_order_id: sell_ids[0].clone(),
+                    reason: RejectReason::VenueError("rejected".into()),
+                    transaction_hash: None,
+                })
+                .unwrap();
+        }
+        runtime.sync_resting_orders(&manager);
+        let intents = runtime.collect_actor_intents(fair_value(105.0, true), &books());
+        assert!(!intents.iter().any(|intent| matches!(
+            intent,
+            OrderIntent::SubmitLimit {
+                side: Side::Sell,
+                ..
+            }
+        )));
+        // The bid can independently hit the collar. Apply only the sell fallback.
+        let fallback = OrderIntent::CancelAllForSide {
+            actor_id,
+            instrument: instrument.clone(),
+            side: Side::Sell,
+        };
+        assert!(intents.contains(&fallback), "{intents:?}");
+        let requests = manager.apply_intents([fallback], 15).unwrap();
+        assert_eq!(requests.len(), sell_ids.len());
+        for id in sell_ids {
+            assert!(requests.iter().any(|request| matches!(
+                request,
+                OrderRequest::Cancel(cancel) if cancel.internal_order_id == id
+            )));
+        }
+    }
 }
 
 /// The resting sell can still fill until the venue confirms its cancel, so
@@ -1753,6 +1869,47 @@ fn actor_value_callbacks_run_before_actor_validity_callbacks() {
 }
 
 #[test]
+fn single_valuation_merges_split_updates_before_dispatch() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    runtime.add_actor(ActorSlot::new(
+        Box::new(ProbeActor::new("Actor:test")),
+        "Midpoint:fair",
+        "KURU1.MONUSDC",
+        0.01,
+    ));
+    let id = SignalId::from("Midpoint:fair");
+    let fair_values = BTreeMap::from([(id.clone(), fair_value(100.0, false))]);
+    let notice = |id, value_dirty, validity_changed| SignalNotification {
+        id,
+        update: SignalUpdate {
+            value_dirty,
+            validity_changed,
+        },
+    };
+    let dispatch = |notifications: &[SignalNotification]| {
+        let update = runtime.single_valuation_update(notifications).unwrap();
+        runtime.collect_actor_intents_from_updates_and_books(
+            &fair_values,
+            &books(),
+            notifications,
+            false,
+            &[],
+            Some(update),
+        )
+    };
+    let mut notifications = [
+        notice(id.clone(), false, true),
+        notice("Midpoint:other".into(), true, false),
+        notice(id, true, false),
+    ];
+    assert_eq!(dispatch(&notifications[..2]), vec![cancel(Side::Sell)]);
+    let both = vec![cancel(Side::Buy), cancel(Side::Sell)];
+    assert_eq!(dispatch(&notifications), both);
+    notifications.reverse();
+    assert_eq!(dispatch(&notifications), both);
+}
+
+#[test]
 fn actor_valuation_change_filter_ignores_unrelated_clock_notifications() {
     let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
     runtime.add_actor(ActorSlot::new(
@@ -1785,6 +1942,233 @@ fn actor_valuation_change_filter_ignores_unrelated_clock_notifications() {
             },
         }])
     );
+}
+
+#[test]
+fn best_price_changes_wake_only_actors_trading_that_book() {
+    let mut engine = runner_with_two_resting_quotes(true).0.engine;
+    engine.strategy.add_actor(ActorSlot::new(
+        Box::new(ProbeActor::new("Actor:probe")),
+        "Midpoint:fair",
+        "KURU1.MONUSDC",
+        0.01,
+    ));
+    let snapshot = |time, instrument: &str, bid, ask, size| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            time,
+            instrument,
+            [FeedBookLevel::aggregate(bid, size)],
+            [FeedBookLevel::aggregate(ask, size)],
+        ))
+    };
+    let mut wakes = |updates| {
+        let cycle = engine
+            .on_market_data_packet(MarketDataPacket::new(updates))
+            .unwrap();
+        assert!(cycle.signal_notifications.is_empty());
+        cycle.order_intents.iter().any(|intent| {
+            matches!(intent, OrderIntent::Cancel { actor_id, .. } if actor_id.as_str() == "Actor:probe")
+        })
+    };
+    let traded = "KURU1.MONUSDC";
+    // The reference midpoint stays at 100.5 as its spread widens.
+    assert!(!wakes(vec![snapshot(3, "REF.MONUSDC", 99.0, 102.0, 50.0)]));
+    assert!(!wakes(vec![snapshot(4, traded, 99.0, 101.0, 50.0)]));
+    assert!(wakes(vec![snapshot(5, traded, 99.5, 101.0, 50.0)]));
+    assert!(wakes(vec![snapshot(6, traded, 99.5, 102.0, 50.0)]));
+    assert!(!wakes(vec![
+        snapshot(7, traded, 99.0, 103.0, 50.0),
+        snapshot(7, traded, 99.5, 102.0, 50.0),
+    ]));
+}
+
+#[test]
+fn a_new_executable_ask_wakes_the_aggressor_at_unchanged_fair_value() {
+    let mut engine = runner_with_two_resting_quotes(true).0.engine;
+    engine.strategy.add_actor(ActorSlot::new(
+        Box::new(sample_aggressor()),
+        "Midpoint:fair",
+        "KURU1.MONUSDC",
+        0.01,
+    ));
+    let cycle = engine
+        .on_book_update(
+            "KURU1.MONUSDC",
+            BookUpdate::new(3, Side::Sell, 100.0, 0.0, 1000.0),
+        )
+        .unwrap();
+    assert!(cycle.signal_notifications.is_empty());
+    assert!(cycle.order_intents.iter().any(|intent| {
+        matches!(
+            intent,
+            OrderIntent::SubmitIoc {
+                side: Side::Buy,
+                ..
+            }
+        )
+    }));
+}
+
+#[test]
+fn impulse_wakeups_compare_with_the_packet_start_after_cleanup() {
+    let mut config = quoter_with_reference_feed_config("");
+    let impulse = SignalId::from("TradeImpactImpulse:impact");
+    config.signals.push(SignalConfig {
+        id: Some(impulse.clone()),
+        signal_type: Some("TradeImpactImpulse".to_owned()),
+        params: Map::from_iter([
+            ("instrument".to_owned(), Value::from("REF.MONUSDC")),
+            ("metric".to_owned(), Value::from("impact_bps")),
+            ("power".to_owned(), Value::from(0.0)),
+        ]),
+    });
+    let mut engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    engine.strategy.add_actor(ActorSlot::new(
+        Box::new(ProbeActor::new("Actor:probe")),
+        impulse.clone(),
+        "KURU1.MONUSDC",
+        0.01,
+    ));
+    let books = ["KURU1.MONUSDC", "REF.MONUSDC"].map(|instrument| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            1,
+            instrument,
+            [FeedBookLevel::aggregate(99.0, 1000.0)],
+            [FeedBookLevel::aggregate(101.0, 1000.0)],
+        ))
+    });
+    engine
+        .on_market_data_packet(MarketDataPacket::new(books.into()))
+        .unwrap();
+    // Midpoint trades each emit a dirty zero. A nonzero impact resets to
+    // zero during cleanup, so the same impact can wake the next packet.
+    for (time, price, count, wakes) in [
+        (2, 100.0, 1, false),
+        (3, 100.0, 2, false),
+        (4, 100.5, 1, true),
+        (5, 100.5, 1, true),
+        (6, 100.0, 1, false),
+    ] {
+        let updates = (0..count)
+            .map(|_| {
+                MarketDataUpdate::trade_update(
+                    "REF.MONUSDC",
+                    TradeUpdate::new(time, Side::Buy, price, 1.0),
+                )
+            })
+            .collect();
+        let cycle = engine
+            .on_market_data_packet(MarketDataPacket::new(updates))
+            .unwrap();
+        assert_eq!(cycle.signal_notifications.len(), count);
+        assert!(
+            cycle
+                .signal_notifications
+                .iter()
+                .all(|n| n.id == impulse && n.update.value_dirty)
+        );
+        assert_eq!(cycle.order_intents.iter().any(|intent| {
+            matches!(intent, OrderIntent::Cancel { actor_id, .. } if actor_id.as_str() == "Actor:probe")
+        }), wakes, "packet {time}");
+        assert_eq!(
+            engine.market_data.signal_snapshot(&impulse),
+            Some(fair_value(0.0, true))
+        );
+    }
+}
+
+#[test]
+fn valuation_round_trips_skip_actor_callbacks_but_keep_signal_notifications() {
+    let mut engine = StrategyEngine::from_config(
+        &quoter_with_reference_feed_config(""),
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let snapshot = |time, instrument: &str, mid: Option<f64>| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            time,
+            instrument,
+            mid.map(|v| FeedBookLevel::aggregate(v - 1.0, 1000.0)),
+            mid.map(|v| FeedBookLevel::aggregate(v + 1.0, 1000.0)),
+        ))
+    };
+    engine
+        .on_market_data_packet(MarketDataPacket::new(vec![
+            snapshot(1, "KURU1.MONUSDC", Some(100.0)),
+            snapshot(1, "REF.MONUSDC", Some(100.0)),
+        ]))
+        .unwrap();
+    // The probe emits a distinct intent for each callback, even if the
+    // Quoter already has the desired orders.
+    engine.strategy.add_actor(ActorSlot::new(
+        Box::new(ProbeActor::new("Actor:probe")),
+        "Midpoint:fair",
+        "KURU1.MONUSDC",
+        0.01,
+    ));
+    let mut run = |time, mids: &[Option<f64>]| {
+        engine
+            .on_market_data_packet(MarketDataPacket::new(
+                mids.iter()
+                    .map(|&m| snapshot(time, "REF.MONUSDC", m))
+                    .collect(),
+            ))
+            .unwrap()
+    };
+    for (time, intermediate) in [(2, Some(99.0)), (3, None)] {
+        let cycle = run(time, &[intermediate, Some(100.0)]);
+        assert_eq!(cycle.signal_notifications.len(), 2);
+        assert!(
+            cycle
+                .signal_notifications
+                .iter()
+                .all(|n| n.update.has_changes())
+        );
+        assert!(cycle.order_intents.is_empty());
+    }
+    // Validity returns to its original state but fair value moves.
+    let moved = run(4, &[None, Some(101.0)]);
+    let callbacks: Vec<_> = moved
+        .order_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            OrderIntent::Cancel { actor_id, side, .. } if actor_id.as_str() == "Actor:probe" => {
+                Some(*side)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callbacks, [Side::Buy]);
+    assert!(!run(5, &[Some(100.0)]).order_intents.is_empty());
+    assert!(!run(6, &[Some(101.0)]).order_intents.is_empty());
+
+    // An empty reference book can pause the Strategy independently of
+    // valuation changes. Check the Actor notifications before that gate.
+    let data = &mut engine.market_data;
+    let id = SignalId::from("Midpoint:fair");
+    let mut batch = ValuationBatch::new(data, [&id].into_iter());
+    let mut notifications = |time, mids: &[Option<f64>]| {
+        batch.capture(data);
+        let raw = data.on_packet_signal_notifications(MarketDataPacket::new(
+            mids.iter()
+                .map(|&m| snapshot(time, "REF.MONUSDC", m))
+                .collect(),
+        ));
+        let filtered = batch.actor_notifications(data, raw.as_slice()).into_owned();
+        (raw, filtered)
+    };
+    assert!(notifications(7, &[None]).1[0].update.validity_changed);
+    // The stored number moves from 101 to 99 while both endpoints are invalid.
+    let (raw, filtered) = notifications(8, &[Some(99.0), None]);
+    assert!(raw.iter().any(|n| n.update.value_dirty));
+    assert!(filtered.iter().all(|n| !n.update.has_changes()));
+    assert!(notifications(9, &[Some(99.0)]).1[0].update.validity_changed);
 }
 
 #[test]
@@ -1869,6 +2253,7 @@ fn a_side_valuation_change_alone_wakes_the_quoter_and_prices_its_side() {
         },
     }];
 
+    assert_eq!(runtime.single_valuation_update(&notifications), None);
     assert!(runtime.actor_valuation_notifications_changed(&notifications));
     assert_eq!(
         runtime.collect_actor_intents_from_updates(&fair_values, &books(), &notifications, false),
@@ -3843,7 +4228,7 @@ fn engine_processes_book_events_through_valuation_and_strategy() {
     let empty_fair_cycle = engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(1, Side::Buy, 98.0, 0.0, 10_000.0),
+            BookUpdate::new(1, Side::Buy, 99.0, 0.0, 10_000.0),
         )
         .unwrap();
 
@@ -3861,7 +4246,7 @@ fn engine_processes_book_events_through_valuation_and_strategy() {
     let fair_cycle = engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(2, Side::Sell, 100.0, 0.0, 10_000.0),
+            BookUpdate::new(2, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
     assert_eq!(fair_cycle.signal_notifications.len(), 1);
@@ -3870,35 +4255,14 @@ fn engine_processes_book_events_through_valuation_and_strategy() {
     assert!(fair_cycle.order_requests.is_empty());
     assert!(engine.strategy.state.launch_fair_value_initialized);
 
-    let kuru_cycle = engine
+    // The first traded bid wakes the Quoter with the settled reference.
+    let quote_cycle = engine
         .on_book_update(
             "KURU1.MONUSDC",
             BookUpdate::new(3, Side::Buy, 99.0, 0.0, 10_000.0),
         )
         .unwrap();
-
-    assert!(kuru_cycle.signal_notifications.is_empty());
-    assert!(kuru_cycle.order_intents.is_empty());
-    assert!(kuru_cycle.order_requests.is_empty());
-
-    let complete_kuru_cycle = engine
-        .on_book_update(
-            "KURU1.MONUSDC",
-            BookUpdate::new(4, Side::Sell, 101.0, 0.0, 10_000.0),
-        )
-        .unwrap();
-
-    assert!(complete_kuru_cycle.signal_notifications.is_empty());
-    assert!(complete_kuru_cycle.order_intents.is_empty());
-    assert!(complete_kuru_cycle.order_requests.is_empty());
-
-    let quote_cycle = engine
-        .on_book_update(
-            "REF.MONUSDC",
-            BookUpdate::new(5, Side::Buy, 100.0, 0.0, 10_000.0),
-        )
-        .unwrap();
-
+    assert!(quote_cycle.signal_notifications.is_empty());
     assert_eq!(
         quote_cycle.order_intents,
         vec![
@@ -3951,10 +4315,20 @@ fn engine_processes_book_events_through_valuation_and_strategy() {
         order.side == Side::Sell && order.status == ActorOrderStatus::PendingSubmit
     }));
 
+    let complete_kuru_cycle = engine
+        .on_book_update(
+            "KURU1.MONUSDC",
+            BookUpdate::new(4, Side::Sell, 101.0, 0.0, 10_000.0),
+        )
+        .unwrap();
+    assert!(complete_kuru_cycle.signal_notifications.is_empty());
+    assert!(complete_kuru_cycle.order_intents.is_empty());
+    assert!(complete_kuru_cycle.order_requests.is_empty());
+
     let maintain_cycle = engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(6, Side::Sell, 100.01, 100.0, 10_000.0),
+            BookUpdate::new(6, Side::Sell, 101.01, 101.0, 10_000.0),
         )
         .unwrap();
 
@@ -4149,7 +4523,7 @@ fn quote_with_ask_resting(options: RuntimeBuildOptions) -> (StrategyEngine, Inte
     engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(2, Side::Sell, 101.0, 0.0, 10_000.0),
+            BookUpdate::new(2, Side::Buy, 100.0, 0.0, 10_000.0),
         )
         .unwrap();
     engine
@@ -4164,10 +4538,11 @@ fn quote_with_ask_resting(options: RuntimeBuildOptions) -> (StrategyEngine, Inte
             BookUpdate::new(4, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
+    // Complete the reference book last so the first quotes see both traded sides.
     let quote_cycle = engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(5, Side::Buy, 100.0, 0.0, 10_000.0),
+            BookUpdate::new(5, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
     let buy_request = quote_cycle
@@ -4727,8 +5102,7 @@ fn engine_action_records_carry_only_the_actors_instrument_position() {
     }
 }
 
-#[test]
-fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
+fn seeded_packet_probe() -> (StrategyEngine, SignalId) {
     let packet_signal = SignalId::from("TradePacketAccumulatorImpulse:signed");
     let accumulator_signal = SignalId::from("Accumulator:signed");
     let fair_signal = SignalId::from("Expression:eop_fair");
@@ -4800,7 +5174,7 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
             InstrumentId::from("KURU1.MONUSDC"),
             fair_signal.clone(),
         )]),
-        resting_orders_dirty: true,
+        resting_order_sync: crate::RestingOrderSync::Full,
         own_resting_order_instruments: Vec::new(),
         own_resting_orders_dirty: true,
         held_for_unseeded_feeds: false,
@@ -4813,7 +5187,11 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
         cancel_recovery: Default::default(),
         rate_limit_backoff: Default::default(),
         last_deadline_ns: None,
+        action_snapshots: None,
+        valuation_batch: Default::default(),
+        valuation_actor_count: 0,
         fair_values_scratch: BTreeMap::new(),
+        intent_scratch: Vec::new(),
         #[cfg(feature = "profiling")]
         profile: StrategyEngineProfile::default(),
     };
@@ -4827,6 +5205,12 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
         )))
         .unwrap();
 
+    (engine, fair_signal)
+}
+
+#[test]
+fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
+    let (mut engine, fair_signal) = seeded_packet_probe();
     let cycle = engine
         .on_market_data_packet(MarketDataPacket::trade_update(
             "KURU1.MONUSDC",
@@ -4834,14 +5218,28 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
         ))
         .unwrap();
 
-    assert_eq!(
-        cycle.order_intents,
-        vec![OrderIntent::Cancel {
-            actor_id: ActorId::from("Actor:eop"),
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
-            side: Side::Buy,
-        }]
+    assert_eq!(cycle.action_records.len(), 2);
+    let first = &cycle.action_records[0];
+    let tail = &cycle.action_records[1];
+    assert_eq!(first.trigger_type, ActionTriggerType::MarketData);
+    assert_eq!(tail.trigger_type, ActionTriggerType::EndOfPacket);
+    assert_eq!(first.fair_value, 3.0);
+    assert_eq!(tail.fair_value, 6.0);
+    assert_eq!(tail.action_type, ActionType::Cancel);
+    assert_eq!(tail.side, Side::Buy);
+
+    let mut runner = StrategyRunner::new(
+        seeded_packet_probe().0,
+        RecordingExecutionVenue::new(),
+        InMemoryPostTradeSink::new(),
     );
+    let deferred = runner
+        .on_market_data_packet(MarketDataPacket::trade_update(
+            "KURU1.MONUSDC",
+            TradeUpdate::new(2, Side::Buy, 100.0, 3.0),
+        ))
+        .unwrap();
+    assert_eq!(deferred, cycle);
     assert_eq!(
         engine.market_data.signal_snapshot(&fair_signal),
         Some(SignalSnapshot {
@@ -5152,7 +5550,7 @@ fn engine_applies_order_events_to_execution_and_strategy_state() {
     engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(2, Side::Sell, 101.0, 0.0, 10_000.0),
+            BookUpdate::new(2, Side::Buy, 100.0, 0.0, 10_000.0),
         )
         .unwrap();
     engine
@@ -5167,10 +5565,11 @@ fn engine_applies_order_events_to_execution_and_strategy_state() {
             BookUpdate::new(4, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
+    // Complete the reference book last so the first quotes see both traded sides.
     let quote_cycle = engine
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(5, Side::Buy, 100.0, 10_000.0, 10_000.0),
+            BookUpdate::new(5, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
 
@@ -5349,7 +5748,7 @@ fn runner_dispatches_requests_and_writes_post_trade_records() {
     runner
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(2, Side::Sell, 101.0, 0.0, 10_000.0),
+            BookUpdate::new(2, Side::Buy, 100.0, 0.0, 10_000.0),
         )
         .unwrap();
     runner
@@ -5364,10 +5763,11 @@ fn runner_dispatches_requests_and_writes_post_trade_records() {
             BookUpdate::new(4, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
+    // Complete the reference book last so the first quotes see both traded sides.
     let quote_cycle = runner
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(5, Side::Buy, 100.0, 99.0, 10_000.0),
+            BookUpdate::new(5, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
 
@@ -6330,6 +6730,7 @@ fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
         let mut runner = runner_with_quotes_on(
             instrument,
             RuntimeBuildOptions::new(0.01)
+                .with_feeds_show_own_orders(true)
                 .with_strategy_id("Strategy:runner")
                 .with_cancel_identifier_for_instrument(
                     instrument,
@@ -6353,6 +6754,7 @@ fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
         }
         runner.poll_venue().unwrap();
 
+        let before = runner.engine.strategy.own_venue_book_orders.clone().unwrap();
         let first = runner
             .on_book_update(
                 "REF.MONUSDC",
@@ -6376,6 +6778,12 @@ fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
                 BookUpdate::new(8, Side::Buy, 100.6, 100.2, 10_000.0),
             )
             .unwrap();
+        // Neither the resting parent nor the unacknowledged child changes
+        // the venue-visible quantity while the modifies are in flight.
+        assert_eq!(
+            runner.engine.strategy.own_venue_book_orders.as_ref(),
+            Some(&before)
+        );
         let second_parents = second
             .order_requests
             .iter()
@@ -6434,6 +6842,10 @@ fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
                 transaction_hash: None,
             });
             runner.on_order_events(updates).unwrap();
+            let runtime = &mut runner.engine.strategy;
+            let incremental = runtime.own_venue_book_orders.take();
+            runtime.sync_own_venue_book_orders(&runner.engine.order_manager);
+            assert_eq!(incremental, runtime.own_venue_book_orders);
             let cycle = runner
                 .on_order_event(OrderEvent::CancelRejected {
                     timestamp: 13,
@@ -6553,7 +6965,7 @@ fn runner_with_quotes_on(
     runner
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(2, Side::Sell, 101.0, 0.0, 10_000.0),
+            BookUpdate::new(2, Side::Buy, 100.0, 0.0, 10_000.0),
         )
         .unwrap();
     runner
@@ -6568,10 +6980,11 @@ fn runner_with_quotes_on(
             BookUpdate::new(4, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
+    // Complete the reference book last so the first quotes see both traded sides.
     let quote_cycle = runner
         .on_book_update(
             "REF.MONUSDC",
-            BookUpdate::new(5, Side::Buy, 100.0, 99.0, 10_000.0),
+            BookUpdate::new(5, Side::Sell, 101.0, 0.0, 10_000.0),
         )
         .unwrap();
     assert_eq!(quote_cycle.order_requests.len(), 2);
@@ -6783,8 +7196,18 @@ impl Actor for EopFairValueProbeActor {
         &self.id
     }
 
-    fn on_signal_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
-        Vec::new()
+    fn on_signal_update(&self, ctx: &ActorContext) -> Vec<OrderIntent> {
+        if ctx.fair_value_number().unwrap_or_default() <= 0.0 {
+            return Vec::new();
+        }
+        vec![OrderIntent::SubmitLimit {
+            actor_id: self.id.clone(),
+            instrument: InstrumentId::from("KURU1.MONUSDC"),
+            side: Side::Buy,
+            price: 99.0,
+            quantity: 1.0,
+            post_only: true,
+        }]
     }
 
     fn on_signal_valid_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
@@ -7130,6 +7553,9 @@ fn shared_actor_notifications_match_per_case_decisions() {
     let books = shared.aggregate_books_for(ordinary.actor_instruments());
     let feeds = SharedFeeds::for_batch(shared);
     snapshots.insert(SignalId::from("Midpoint:fair"), fair_value(105.0, true));
+    let marks = ordinary.pnl_mark_values_from(&snapshots).unwrap();
+    let feeds = feeds.with_pnl_marks(&marks);
+    let mut last_metrics = None;
     for (time, id) in [(10, "TimeClock:1s"), (11, "Midpoint:fair")] {
         let notifications = [SignalNotification {
             id: SignalId::from(id),
@@ -7138,15 +7564,51 @@ fn shared_actor_notifications_match_per_case_decisions() {
                 validity_changed: false,
             },
         }];
-        let cached = feeds.with_actor_notifications(&ordinary.strategy, &notifications);
+        let cached = feeds
+            .with_actor_notifications(&ordinary.strategy, &notifications)
+            .with_cached_metrics(last_metrics.as_ref());
+        assert!(!feeds.quiet_inputs());
+        assert_eq!(cached.quiet_inputs(), time == 10);
         let expected = ordinary
             .on_shared_market_data_cycle(time, 0, &notifications, &snapshots, &books, feeds)
             .unwrap();
         let actual = batch
             .on_shared_market_data_cycle(time, 0, &notifications, &snapshots, &books, cached)
             .unwrap();
+        last_metrics = actual.metrics;
+        assert!(last_metrics.is_some());
+        assert_eq!(batch.strategy.state, ordinary.strategy.state);
         assert_eq!(actual, expected);
         assert_eq!(actual.order_requests.is_empty(), time == 10);
+        if time == 10 {
+            assert!(batch.stable_after_batch_cycle());
+            batch.strategy.state.mode = StrategyMode::Stopped;
+            assert!(!batch.stable_after_batch_cycle());
+            batch.strategy.state.mode = StrategyMode::Normal;
+        }
+    }
+}
+
+#[test]
+fn a_single_mark_must_cover_every_position() {
+    let shared = &runner_with_two_resting_quotes(true).0.engine.market_data;
+    let mut engine = runner_with_two_resting_quotes(true).0.engine;
+    let snapshots = shared.signal_snapshots_for(engine.fair_value_signal_ids());
+    let books = shared.aggregate_books_for(engine.actor_instruments());
+    let marks = engine.pnl_mark_values_from(&snapshots).unwrap();
+    assert_eq!(marks.len(), 1);
+    let feeds = SharedFeeds::for_batch(shared).with_pnl_marks(&marks);
+    engine
+        .strategy
+        .set_position_for_instrument("REF.MONUSDC", 1.0);
+    for at in [10, 11] {
+        let cycle = engine
+            .on_shared_market_data_cycle(at, 0, &[], &snapshots, &books, feeds)
+            .unwrap();
+        assert!(cycle.metrics.is_none());
+        engine
+            .strategy
+            .set_position_for_instrument("KURU1.MONUSDC", 2.0);
     }
 }
 
@@ -9148,6 +9610,75 @@ fn cancel_excess_short_sells_accounts_for_side_cancel_before_order_cancel() {
 }
 
 #[test]
+fn reduce_position_cancels_stale_quote_when_replacement_cannot_fit() {
+    struct ReplacementActor(ActorId, InstrumentId);
+    impl Actor for ReplacementActor {
+        fn id(&self) -> &ActorId {
+            &self.0
+        }
+        fn on_signal_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
+            vec![OrderIntent::SubmitLimit {
+                actor_id: self.0.clone(),
+                instrument: self.1.clone(),
+                side: Side::Sell,
+                price: 100.2,
+                quantity: 10.0,
+                post_only: true,
+            }]
+        }
+        fn on_signal_valid_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+        fn cancel_side_on_blocked_submit(&self) -> bool {
+            true
+        }
+    }
+
+    let instrument = InstrumentId::from("KURU2.MONUSDC");
+    let actor_id = ActorId::from("Quoter:q1");
+    let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+    state.mode = StrategyMode::ReducePosition;
+    let mut runtime = StrategyRuntime::new(state);
+    runtime.set_position_for_instrument(instrument.clone(), 10.0);
+    runtime.add_actor(
+        ActorSlot::new(
+            Box::new(ReplacementActor(actor_id.clone(), instrument.clone())),
+            "Midpoint:fair",
+            instrument.clone(),
+            0.01,
+        )
+        .with_resting_orders(vec![RestingOrder {
+            internal_order_id: InternalOrderId::from("stale"),
+            side: Side::Sell,
+            price: 100.1,
+            remaining_quantity: 10.0,
+            filled_quantity: 0.0,
+            status: ActorOrderStatus::Resting,
+            parent_internal_order_id: None,
+            modify_group: None,
+        }]),
+    );
+    let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
+    let books = BTreeMap::from([(
+        instrument.clone(),
+        BookEvent::new(
+            instrument.clone(),
+            vec![BookLevel::new(99.9, 100.0)],
+            vec![BookLevel::new(100.1, 100.0)],
+        ),
+    )]);
+
+    assert_eq!(
+        runtime.collect_actor_intents_from_snapshots(&fair_values, &books),
+        vec![OrderIntent::CancelAllForSide {
+            actor_id,
+            instrument,
+            side: Side::Sell,
+        }]
+    );
+}
+
+#[test]
 fn batch_quote_hold_requires_current_orders_position_mode_and_valuation() {
     let order = |side, price| RestingOrder {
         internal_order_id: InternalOrderId::from(format!("resting-{price}")),
@@ -9521,5 +10052,66 @@ mod modify_exposure {
             )),
             "{intents:?}"
         );
+    }
+}
+
+#[test]
+fn missing_valuation_does_not_block_a_protective_cancel() {
+    let mut runner = runner_with_two_pending_quotes(
+        RuntimeBuildOptions::new(0.01)
+            .with_strategy_id("Strategy:runner")
+            .with_cancel_identifier(CancelOrderIdentifier::VenueOrderId),
+    );
+    let id = runner.venue.requests()[0].internal_order_id().clone();
+    let gap = runner
+        .cancel_all_for_invalid_feed(6, ActionTriggerType::FeedGap)
+        .unwrap();
+    assert!(gap.order_requests.is_empty());
+    let cycle = runner
+        .on_order_event_with_context(
+            OrderEvent::Accepted {
+                timestamp: 7,
+                internal_order_id: id.clone(),
+                venue_order_id: "77".into(),
+                transaction_hash: None,
+            },
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert!(
+        matches!(runner.venue.requests().last(), Some(OrderRequest::Cancel(c)) if c.internal_order_id == id)
+    );
+    assert_eq!(cycle.action_records.len(), 1);
+    let record = &cycle.action_records[0];
+    assert_eq!(record.internal_order_id.as_ref(), Some(&id));
+    assert!(!record.fair_value_is_valid);
+    assert!(!record.top_level_signals[0].is_valid);
+}
+
+#[test]
+fn feed_gap_cancels_keep_their_decision_context() {
+    let mut runner = runner_with_two_pending_quotes(
+        RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:runner"),
+    );
+    #[cfg(feature = "profiling")]
+    runner.engine.set_profiling_enabled(true);
+    let cycle = runner
+        .cancel_all_for_invalid_feed(6, ActionTriggerType::FeedGap)
+        .unwrap();
+    assert_eq!(cycle.action_records.len(), 2);
+    assert_eq!(runner.venue.requests().len(), 4);
+    for record in cycle.action_records {
+        assert_eq!(record.action_type, ActionType::Cancel);
+        assert_eq!(record.trigger_type, ActionTriggerType::FeedGap);
+        assert_eq!(record.fair_value, 100.5);
+        assert!(record.price.is_some());
+    }
+    #[cfg(feature = "profiling")]
+    {
+        let profile = &runner.engine.profile;
+        assert_eq!(profile.action_snapshot_capture.count, 1);
+        assert_eq!(profile.action_records_after_send.count, 1);
+        assert_eq!(profile.action_records, profile.action_records_after_send);
     }
 }

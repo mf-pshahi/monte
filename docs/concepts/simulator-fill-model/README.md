@@ -22,6 +22,9 @@ first for the simulation loop and latency. Level venues:
 [Level Venues](level-venues.md) and
 [Level Venue Measurements](level-venue-measurements.md).
 
+When adding a venue or changing fill rules, use the
+[Simulator Invariants](../../checklists/simulator-invariants.md) checklist.
+
 ## Contents
 
 - [Scope](#scope)
@@ -47,11 +50,11 @@ first for the simulation loop and latency. Level venues:
 | --- | --- | --- |
 | Order-by-order | Aftermath Perps, Kuru, KURU2, Crystal | Behind the named resting orders ([Queue Model](#queue-model)) |
 | Level | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kalshi, Kraken, KuCoin, Lighter, OKX, Ondo, Polymarket, QFEX, Travix, Upbit | Estimated from the levels ([Level Venues](level-venues.md)) |
+| Pendle LOB | PENDLELOB | Estimated by implied-APY bucket ([Level Venues](level-venues.md#pendle-lob-apy-keyed-levels)) |
 | AMM curve | UNIV3, UNIV4 (`Clmm`), PENDLE (`PendleAmm`, IOC swaps only) | No FIFO queue; IOC swaps walk the drawn curve levels (UNIV3/UNIV4 also allow resting range orders with no queue ahead; PENDLE rejects passive orders) |
 
 Strategy simulation rejects a simulator on any other instrument, including
-Databento (no queue model wired in), PENDLELOB (book-only), and
-SLIPSTREAM (dynamic fees).
+Databento (no queue model wired in) and SLIPSTREAM (dynamic fees).
 
 ## Queue Model
 

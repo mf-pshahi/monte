@@ -38,7 +38,8 @@ Order IDs, states, and modifies: [Order Management](order-management.md).
 
 Each replay step:
 
-1. Historical replay emits a market-data packet or `TimeClock` tick.
+1. Historical replay emits a market-data packet or `TimeClock` tick, or wakes
+   at the simulator's next order event or the Strategy's next deadline.
 2. The simulation handler advances the simulator to that timestamp and polls
    any due order events.
 3. The Strategy processes the packet or tick through the same Signal, Actor,
@@ -65,8 +66,15 @@ timestamps of historical market-data packets and scheduled `TimeClock` ticks.
 
 - Pending simulator work becomes visible when the handler calls
   `advance_to(timestamp)` with a timestamp at or after its visibility time. If
-  no packet or tick lands exactly on it, it is emitted on the next replay
-  timestamp past it.
+  no packet or tick lands exactly on it, replay wakes at that time, so the
+  Strategy answers an order event on the book it had then rather than on the
+  next packet's. Replay wakes at most once per timestamp: requests with zero
+  latency that keep answering each other wait for the next packet.
+- Replay also wakes when a private update reaches the simulator. On venue
+  time this is the venue timestamp. With negative `fill_delta_vs_md_ms` it
+  is the receive timestamp minus the lookahead. A fill can then trigger a
+  requote before the next trade, even when both public packets arrive later.
+  A deadline belonging to another batch case alone does not run this case.
 - The simulator sees each market-data packet before the Strategy does, so a
   fill caused by the packet, if visible at or before the packet timestamp, is
   polled before the Strategy processes that packet's Signal updates.
@@ -296,11 +304,15 @@ Some feeds need particular care when interpreting venue time:
 - **Polymarket:** `last_trade_price.timestamp` reflects publish time, about
   24 ms after the book update that shows the match.
 
-When every simulator uses venue time, replay keeps the whole run's updates
-only for simulated instruments in the requested feed list. It reads those
-feeds twice, first for matching and then alongside the reference feeds for
-the strategy. Both passes use the same 60-second receive-time windows from
-`init_ns`, preserving file order within each window. A mix of venue and
+When every simulator uses venue time, matching and strategy replay both
+stream 60-second receive-time windows from `init_ns`. Each simulated
+instrument in the requested feed list has its own matching reader, which
+can read ahead of the strategy independently. Equal venue timestamps keep
+replay order, including file order within each feed and window.
+
+If the first nonempty window has no venue timestamp, matching may scan
+ahead and reopen that feed to apply the initial timestamp rule without
+holding the entire untimed prefix in memory. A mix of venue and
 receive clocks or a receive-time simulator with negative
 `fill_delta_vs_md_ms` still buffers all feeds.
 

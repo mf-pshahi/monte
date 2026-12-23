@@ -13,7 +13,11 @@ use monte_core::{Side, Timestamp};
 use monte_engine::{BookSnapshot, SourceExchange};
 use monte_feed::{BookUpdate, CrossingEvidence, FeedBookLevel, evidence_crosses_itself};
 use reconciliation::{QueueDrops, ShownDrops, Traded};
-use std::{collections::BTreeMap, ops::Bound};
+use std::{
+    collections::BTreeMap,
+    ops::Bound,
+    sync::{Arc, LazyLock},
+};
 
 /// How the simulator places an order of ours in a level's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,9 +34,15 @@ pub(super) enum QueueModel {
     Clmm,
     /// Pendle V2 AMM pool: drawn PT/YT books already include the time-varying
     /// swap fee in each marginal telescoping level price. IOC swaps walk the
-    /// level book directly, and passive/resting orders are rejected because
-    /// the AMM holds no resting limit orders.
-    PendleAmm,
+    /// level book directly, consumed liquidity persists across pure time-decay
+    /// and `pyIndex` redraws, the book invalidates at maturity, and passive
+    /// resting orders are rejected because the AMM holds no resting limit orders.
+    PendleAmm(super::pendle_amm::PendleAmmModel),
+    /// Pendle Limit Order Book (`PENDLELOB`): resting limit orders live at
+    /// fixed implied APY rather than fixed PT/YT price, so `LevelBook` keys
+    /// levels, trades, and resting queues by canonical APY bucket while
+    /// executing fills at real `accountingAsset` prices.
+    PendleLob(super::pendle_lob::PendleLobModel),
 }
 
 impl QueueModel {
@@ -127,10 +137,23 @@ impl QueueModel {
                 crossing_spares_canceling: true,
             })),
             SourceExchange::Univ3 | SourceExchange::Univ4 => Some(Self::Clmm),
-            SourceExchange::Pendle => Some(Self::PendleAmm),
+            SourceExchange::Pendle => {
+                super::pendle_amm::PendleAmmModel::from_instrument(instrument).map(Self::PendleAmm)
+            }
+            SourceExchange::PendleLob => super::pendle_lob::PendleLobModel::from_instrument(
+                instrument,
+                LevelFeed {
+                    images: true,
+                    is_kalshi: false,
+                    book_lead_ns: PENDLE_LOB_BOOK_LEAD_NS,
+                    drop_merge_ns: PENDLE_LOB_BOOK_LEAD_NS,
+                    is_kraken_futures: false,
+                    crossing_spares_canceling: false,
+                },
+            )
+            .map(Self::PendleLob),
             // Slipstream has dynamic fees, while Clmm assumes a static rate.
-            SourceExchange::PendleLob
-            | SourceExchange::Slipstream
+            SourceExchange::Slipstream
             | SourceExchange::DatabentoMbo(_)
             | SourceExchange::Other(_) => None,
         }
@@ -149,6 +172,10 @@ const COINBASE_BOOK_LEAD_NS: Timestamp = 100 * NS_PER_MS;
 /// rather than the 380-645 ms perp trade-lag tail so a 20 ms book does not
 /// misclassify genuine cancels as shown trades.
 const GATE_BOOK_LEAD_NS: Timestamp = 200 * NS_PER_MS;
+/// Pendle Limit Order Book publishes Socket.IO book snapshots on a ~4-5 s
+/// cadence while on-chain `OrderFilledV2` logs arrive within ~1 s of block
+/// inclusion, so trades lead the book snapshots (`0` ns book lead).
+const PENDLE_LOB_BOOK_LEAD_NS: Timestamp = 0;
 /// How long a trade on a venue that sends level changes stands in for the
 /// change that will show it. Changes follow their trades within 150 ms on
 /// Bybit, OKX and Lighter, 4 ms on Kraken, and 600 ms on Coinbase. One that never comes was
@@ -410,7 +437,7 @@ pub(super) struct LevelBook {
     /// After a gap, one side can recover from deltas before the other.
     awaiting_seed: [bool; 2],
     feed: LevelFeed,
-    quantities: BTreeMap<LevelKey, f64>,
+    quantities: Arc<BTreeMap<LevelKey, f64>>,
     /// On a venue that sends images, each side's deepest price in the last
     /// one, or `None` for a side it showed empty. A price beyond it is out of
     /// view, not empty. A venue that sends changes has no such edge but the
@@ -445,7 +472,7 @@ impl LevelBook {
             feed,
             // Kalshi deltas cannot establish depth at untouched prices.
             awaiting_seed: [feed.is_kalshi; 2],
-            quantities: BTreeMap::new(),
+            quantities: Arc::default(),
             deepest_bid: None,
             deepest_ask: None,
             best_bid_bound: None,
@@ -456,6 +483,63 @@ impl LevelBook {
             next_order_sequence: 1,
             aggressed: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn shares_depth(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.quantities, &other.quantities)
+    }
+
+    // Full snapshots replace all public history. Partial images preserve
+    // deeper levels and prints, so only start sharing from an empty book.
+    pub(super) fn can_follow_snapshot(&self, source: &Self) -> bool {
+        self.feed.images == source.feed.images
+            && (!self.feed.images
+                || self.shares_depth(source)
+                || (self.quantities.is_empty()
+                    && source.quantities.is_empty()
+                    && self.traded.is_empty()
+                    && source.traded.is_empty()))
+    }
+
+    // Release all readers before the writer updates depth. No case can
+    // run an order against the placeholder between detach and follow.
+    pub(super) fn detach_depth(&mut self) {
+        static EMPTY: LazyLock<Arc<BTreeMap<LevelKey, f64>>> = LazyLock::new(Arc::default);
+        self.quantities = Arc::clone(&EMPTY);
+    }
+
+    pub(super) fn follow_depth(&mut self, source: &Self, changes: &[BookUpdate]) {
+        debug_assert_eq!(self.feed.book_lead_ns, 0);
+        // A diff switches a partial-image feed to incremental depth.
+        self.feed.images = source.feed.images;
+        self.quantities = Arc::clone(&source.quantities);
+        self.best_bid_bound = source.best_bid_bound;
+        self.best_ask_bound = source.best_ask_bound;
+        self.deepest_bid = source.deepest_bid;
+        self.deepest_ask = source.deepest_ask;
+        self.awaiting_seed = source.awaiting_seed;
+        // These feeds have no case-specific reduction cutoffs. Only
+        // simulated consumption depends on which orders this case sent.
+        self.traded.clone_from(&source.traded);
+        self.earliest_traded_ts = source.earliest_traded_ts;
+        if !self.aggressed.is_empty() {
+            // A deletion followed by a refill in one message resets consumption.
+            for change in changes {
+                let key = LevelKey::new(change.side, self.feed.matching_price(change.price));
+                if let Some(taken) = self.aggressed.get_mut(&key) {
+                    *taken = taken.min(change.qty_after);
+                }
+            }
+            self.cap_aggressed();
+        }
+    }
+
+    fn cap_aggressed(&mut self) {
+        let quantities = &self.quantities;
+        self.aggressed.retain(|key, aggressed| {
+            *aggressed = aggressed.min(quantities.get(key).copied().unwrap_or(0.0));
+            *aggressed > QTY_EPSILON
+        });
     }
 
     pub(super) fn feed(&self) -> LevelFeed {
@@ -480,6 +564,15 @@ impl LevelBook {
     }
 
     pub(super) fn apply_image_with_origin(&mut self, snapshot: &BookSnapshot, recorder: bool) {
+        self.apply_snapshot(snapshot, recorder, self.feed.images);
+    }
+
+    pub(super) fn apply_snapshot(
+        &mut self,
+        snapshot: &BookSnapshot,
+        recorder: bool,
+        partial: bool,
+    ) {
         // A recorder image repeats the latest book, which can still lag
         // prints. An invalidation already resets the book before reseeding.
         if recorder && self.feed.is_kalshi {
@@ -496,7 +589,7 @@ impl LevelBook {
         // what trades took from it since, until an image reaches it again. A
         // venue that sends changes has no such edge: its snapshot is the
         // whole book, so every level it holds is covered.
-        let images = self.feed.images;
+        let images = partial;
         let past_the_edge =
             move |key: &LevelKey| images && !image_reaches(*key, deepest_bid, deepest_ask);
         if self.feed.book_lead_ns > 0 {
@@ -525,13 +618,13 @@ impl LevelBook {
                     }
                 }
             } else {
-                for (&key, &qty) in &self.quantities {
+                for (&key, &qty) in self.quantities.iter() {
                     record_covered_drop(key, qty);
                 }
             }
         }
         if !images {
-            self.quantities = shown;
+            self.quantities = Arc::new(shown);
         } else if self.quantities.len() <= shown.len().saturating_mul(2) {
             if let Some(deepest) = deepest_bid {
                 for (&key, &qty) in self.quantities.range(LevelKey::range(
@@ -549,13 +642,13 @@ impl LevelBook {
                     shown.insert(key, qty);
                 }
             }
-            self.quantities = shown;
+            self.quantities = Arc::new(shown);
         } else {
             let covered = covered_keys(&self.quantities, Some((deepest_bid, deepest_ask)));
             for key in &covered {
-                self.quantities.remove(key);
+                Arc::make_mut(&mut self.quantities).remove(key);
             }
-            self.quantities.extend(&shown);
+            Arc::make_mut(&mut self.quantities).extend(&shown);
         }
         self.deepest_bid = deepest_bid;
         self.deepest_ask = deepest_ask;
@@ -584,11 +677,7 @@ impl LevelBook {
                 self.earliest_traded_ts = None;
             }
         }
-        let quantities = &self.quantities;
-        self.aggressed.retain(|key, aggressed| {
-            *aggressed = aggressed.min(quantities.get(key).copied().unwrap_or(0.0));
-            *aggressed > QTY_EPSILON
-        });
+        self.cap_aggressed();
         self.debug_check_bounds();
     }
 
@@ -637,7 +726,7 @@ impl LevelBook {
                 }
             }
             if change.qty_after > QTY_EPSILON {
-                self.quantities.insert(key, change.qty_after);
+                Arc::make_mut(&mut self.quantities).insert(key, change.qty_after);
                 match change.side {
                     Side::Buy => {
                         self.best_bid_bound =
@@ -649,7 +738,7 @@ impl LevelBook {
                     }
                 }
             } else {
-                self.quantities.remove(&key);
+                Arc::make_mut(&mut self.quantities).remove(&key);
             }
             if self.feed.is_kraken_futures {
                 on_change(key, self.level(key).unwrap_or(0.0));
@@ -702,7 +791,7 @@ impl LevelBook {
                     .map(|(key, _)| *key)
                     .collect::<Vec<_>>();
                 for key in stale {
-                    self.quantities.remove(&key);
+                    Arc::make_mut(&mut self.quantities).remove(&key);
                     self.traded.remove(&key);
                     // The level is gone, so what our orders took from it is
                     // too, as it is when a change or an image empties one.
@@ -747,6 +836,18 @@ impl LevelBook {
         if quantity <= QTY_EPSILON {
             return;
         }
+        self.apply_print_depth(timestamp, resting_side, price, quantity, batch);
+    }
+
+    // A valid print can clear better levels even if its exact price has no depth.
+    pub(super) fn apply_print_depth(
+        &mut self,
+        timestamp: Timestamp,
+        resting_side: Side,
+        price: f64,
+        quantity: f64,
+        batch: Option<Timestamp>,
+    ) {
         let mut inserted_traded = false;
         let may_have_better = match resting_side {
             Side::Buy => self.best_bid_bound.is_some_and(|b| b > price),
@@ -774,7 +875,7 @@ impl LevelBook {
             }
         }
         let key = LevelKey::new(resting_side, price);
-        if batch.is_some() || self.quantities.contains_key(&key) {
+        if quantity > QTY_EPSILON && (batch.is_some() || self.quantities.contains_key(&key)) {
             self.traded
                 .entry(key)
                 .or_default()
@@ -992,12 +1093,50 @@ impl LevelBook {
         simulated_only.then_some(CrossedRealLiquidity::SimulatedOnly)
     }
 
+    /// Walk the raw levels in IOC execution order, including exhausted levels.
+    pub(super) fn curve_levels(&self, side: Side) -> impl Iterator<Item = (LevelKey, f64)> + '_ {
+        let mut levels = self
+            .quantities
+            .range(LevelKey::range(side, (Bound::Unbounded, Bound::Unbounded)));
+        std::iter::from_fn(move || {
+            let (&key, &qty) = match side {
+                Side::Buy => levels.next_back(),
+                Side::Sell => levels.next(),
+            }?;
+            Some((key, qty))
+        })
+    }
+
+    pub(super) fn clear_aggressed(&mut self) {
+        self.aggressed.clear();
+    }
+
     pub(super) fn aggress(&mut self, key: LevelKey, quantity: f64) {
         *self.aggressed.entry(key).or_default() += quantity;
     }
 
-    fn aggressed_at(&self, key: LevelKey) -> f64 {
+    pub(super) fn aggressed_at(&self, key: LevelKey) -> f64 {
         self.aggressed.get(&key).copied().unwrap_or(0.0)
+    }
+
+    pub(super) fn has_aggressed(&self) -> bool {
+        !self.aggressed.is_empty()
+    }
+
+    pub(super) fn has_levels(&self) -> bool {
+        !self.quantities.is_empty()
+    }
+
+    pub(super) fn aggressed_entries(&self) -> Vec<(LevelKey, f64)> {
+        self.aggressed.iter().map(|(&k, &v)| (k, v)).collect()
+    }
+
+    pub(super) fn level_keys(&self) -> std::collections::BTreeSet<LevelKey> {
+        self.quantities.keys().copied().collect()
+    }
+
+    pub(super) fn raw_quantity(&self, key: LevelKey) -> Option<f64> {
+        self.quantities.get(&key).copied()
     }
 
     /// The resting levels `taker_side` at `limit_price` crosses, best first,
@@ -1124,6 +1263,56 @@ mod tests {
         is_kalshi: false,
         crossing_spares_canceling: false,
     };
+
+    #[test]
+    fn partial_images_keep_deeper_levels_private_until_histories_match() {
+        let mut first = LevelBook::new(IMAGES);
+        let mut second = LevelBook::new(IMAGES);
+        assert!(second.can_follow_snapshot(&first));
+        first.apply_image(&image(&[(98.0, 5.0)], &[]));
+        second.apply_image(&image(&[(98.0, 3.0)], &[]));
+        assert!(!second.can_follow_snapshot(&first));
+        let shallow = image(&[(99.0, 2.0)], &[]);
+        first.apply_image(&shallow);
+        second.apply_image(&shallow);
+        let key = LevelKey::new(Side::Buy, 98.0);
+        assert_eq!(first.level(key), Some(5.0));
+        assert_eq!(second.level(key), Some(3.0));
+
+        // Once both feeds switch to diffs, a full snapshot can reunite them.
+        let change = BookUpdate::new(1, Side::Buy, 99.0, 2.0, 1.0);
+        first.apply_changes(1, std::slice::from_ref(&change));
+        assert!(!second.can_follow_snapshot(&first));
+        second.apply_changes(1, &[change]);
+        assert!(second.can_follow_snapshot(&first));
+    }
+
+    #[test]
+    fn shared_depth_keeps_consumption_private_across_deletes_and_refills() {
+        let mut first = LevelBook::new(CHANGES);
+        let mut second = LevelBook::new(CHANGES);
+        let key = LevelKey::new(Side::Sell, 10.0);
+        let ask = |qty| BookUpdate::new(0, Side::Sell, 10.0, 0.0, qty);
+        first.apply_changes(0, &[ask(8.0)]);
+        second.follow_depth(&first, &[]);
+        first.aggress(key, 1.0);
+        second.aggress(key, 6.0);
+        for (qty, expected) in [(4.0, 4.0), (0.0, 0.0)] {
+            let changes = [ask(qty), ask(8.0)];
+            second.detach_depth();
+            assert_eq!(Arc::strong_count(&first.quantities), 1);
+            first.apply_changes(1, &changes);
+            second.follow_depth(&first, &changes);
+            assert!(second.shares_depth(&first));
+            assert_eq!(second.aggressed_at(key), expected);
+            assert_eq!(first.aggressed_at(key), qty.min(1.0));
+        }
+        // An independently replayed case must leave the group on write.
+        second.apply_changes(2, &[ask(3.0)]);
+        assert!(!second.shares_depth(&first));
+        assert_eq!(first.level(key), Some(8.0));
+        assert_eq!(second.level(key), Some(3.0));
+    }
 
     fn in_view(ahead: f64, level_quantity: f64) -> LevelQueuePosition {
         LevelQueuePosition::in_view(ahead, level_quantity)
@@ -1258,6 +1447,75 @@ mod tests {
         assert_eq!(bid(97.0), None);
         assert_eq!(ask(101.0), Some(3.0));
         assert_eq!(ask(102.0), None);
+    }
+
+    #[test]
+    fn curve_reprice_preserves_each_consumed_prefix_across_splits_and_merges() {
+        let mut book = LevelBook::new(LevelFeed::default());
+        book.apply_image(&image(&[(0.4, 10.0)], &[(0.6, 2.0), (0.7, 8.0)]));
+        book.aggress(LevelKey::new(Side::Buy, 0.4), 7.0);
+        book.aggress(LevelKey::new(Side::Sell, 0.6), 2.0);
+        book.aggress(LevelKey::new(Side::Sell, 0.7), 3.0);
+        // Split the bid and merge the asks, retaining one key on each side.
+        let mut state = crate::simulator::pendle_amm::PendleAmmState::default();
+        state.apply_curve_reprice(
+            &mut book,
+            1,
+            &[
+                BookUpdate::new(1, Side::Buy, 0.4, 10.0, 4.0),
+                BookUpdate::new(1, Side::Buy, 0.3, 0.0, 6.0),
+                BookUpdate::new(1, Side::Sell, 0.6, 2.0, 0.0),
+                BookUpdate::new(1, Side::Sell, 0.7, 8.0, 10.0),
+            ],
+            1,
+            1.0,
+        );
+        assert_eq!(
+            book.next_crossed_level(Side::Sell, 0.3),
+            Some((LevelKey::new(Side::Buy, 0.3), 3.0))
+        );
+        assert_eq!(
+            book.next_crossed_level(Side::Buy, 0.7),
+            Some((LevelKey::new(Side::Sell, 0.7), 5.0))
+        );
+    }
+
+    #[test]
+    fn quiet_redraw_restores_consumed_ranges_after_a_partial_depth_loss() {
+        let mut book = LevelBook::new(LevelFeed::default());
+        let mut state = crate::simulator::pendle_amm::PendleAmmState::default();
+        let best = LevelKey::new(Side::Buy, 0.4);
+        let next = LevelKey::new(Side::Buy, 0.3);
+        book.apply_image(&image(&[(0.4, 5.0), (0.3, 5.0)], &[]));
+        book.aggress(best, 3.0);
+        book.aggress(next, 4.0);
+        // Only the first six units are visible. One of the four consumed
+        // units at the second bid remains visible inside the merged bid.
+        state.apply_curve_reprice(
+            &mut book,
+            1,
+            &[
+                BookUpdate::new(1, Side::Buy, 0.4, 5.0, 6.0),
+                BookUpdate::new(1, Side::Buy, 0.3, 5.0, 0.0),
+            ],
+            1,
+            1.0,
+        );
+        assert_eq!(book.aggressed_at(best), 4.0);
+        book.aggress(best, 1.0);
+        state.record_fill(Side::Buy, 1.0);
+        state.apply_curve_reprice(
+            &mut book,
+            2,
+            &[
+                BookUpdate::new(2, Side::Buy, 0.4, 6.0, 5.0),
+                BookUpdate::new(2, Side::Buy, 0.3, 0.0, 5.0),
+            ],
+            2,
+            1.0,
+        );
+        assert_eq!(book.aggressed_at(best), 4.0);
+        assert_eq!(book.aggressed_at(next), 4.0);
     }
 
     #[test]

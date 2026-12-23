@@ -24,7 +24,7 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use monte_core::{ActionLifecycleTimestamps, InstrumentId};
 use monte_execution::{ExecutionError, RejectReason};
 use serde_json::{Value, json};
@@ -504,10 +504,17 @@ impl QfexSession {
                     self.drain_after_fatal().await;
                     return;
                 }
-                SessionEnd::Disconnected(reason) => {
-                    eprintln!("QFEX order-entry disconnected: {reason}; attempting recovery");
-                    self.socket = None;
-                    match self.recover().await {
+                SessionEnd::Disconnected(mut reason) => {
+                    let deadline = Instant::now() + self.recovery_limits.reconnect;
+                    let recovered = loop {
+                        eprintln!("QFEX order-entry disconnected: {reason}; attempting recovery");
+                        self.socket = None;
+                        match self.recover(deadline).await {
+                            Err(Interrupt::Lost(err)) if Instant::now() < deadline => reason = err,
+                            recovered => break recovered,
+                        }
+                    };
+                    match recovered {
                         Ok(()) => {
                             eprintln!("QFEX order-entry recovered");
                         }
@@ -737,8 +744,7 @@ impl QfexSession {
         Ok(())
     }
 
-    async fn recover(&mut self) -> Result<(), Interrupt> {
-        let reconnect_deadline = Instant::now() + self.recovery_limits.reconnect;
+    async fn recover(&mut self, reconnect_deadline: Instant) -> Result<(), Interrupt> {
         let socket_res = retry_until_or_shutdown(
             reconnect_deadline,
             "QFEX Trade WS reconnect",
@@ -842,6 +848,25 @@ impl QfexSession {
                 let pos = resp.position_for(&self.config.venue_symbol);
                 self.tracker.rules().signed_position_to_lots(pos)
             });
+            // A cancel or fill may follow the trade response in the same
+            // socket read, or arrive while REST is reporting the position.
+            loop {
+                let socket = self.socket.as_mut().expect("recovery socket");
+                let Some(frame) = socket.next().now_or_never() else {
+                    break;
+                };
+                if Instant::now() >= settle_deadline {
+                    return Err(Interrupt::Failed(ExecutionError::new(
+                        "QFEX timed out replaying recovery frames",
+                    )));
+                }
+                if let Some(text) = read_frame(socket, frame, VENUE_NAME)
+                    .await
+                    .map_err(Interrupt::Lost)?
+                {
+                    self.handle_text(&text).map_err(Interrupt::Failed)?;
+                }
+            }
             let past_deadline = Instant::now() >= settle_deadline;
             let expected = self.tracker.position_lots();
             let confirmed = position_confirmed(
@@ -862,6 +887,11 @@ impl QfexSession {
                 VENUE_NAME,
             )
             .await?;
+        }
+
+        let cancel_events = self.tracker.release_pending_cancels(now_timestamp_ns());
+        if !cancel_events.is_empty() {
+            self.output.emit_all(cancel_events);
         }
 
         // Advance the trade query cursor monotonically with a 60s overlap

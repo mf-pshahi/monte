@@ -1425,10 +1425,25 @@ class DeploymentServicesTests(unittest.TestCase):
         # category for both units: the last one written wins and one category
         # goes unrecorded.
         self.assertNotIn("BINANCE_CATEGORY", env_example(config))
-        self.assertIn("SEGMENT_SECONDS=900", env_example(config))
         for category in ("spot", "perp"):
             service = next(s for s in config.recorders if s.name == f"binance-{category}")
             self.assertIn(f"Environment=BINANCE_CATEGORY={category}", recorder_unit(config, service))
+
+    def test_the_shared_env_file_does_not_override_any_recorders_settings(self) -> None:
+        config = DeploymentConfig.from_file(
+            Path(__file__).resolve().parents[1]
+            / "control-repo-example/deploy/hosts/fal0/production-services.json"
+        )
+        shared = dict(
+            line.split("=", 1)
+            for line in env_example(config).splitlines()
+            if not line.startswith("#")
+        )
+        for service in config.recorders:
+            for key, value in service.extra_env.items():
+                self.assertEqual(shared.get(key, value), value, f"{service.name} {key}")
+        # Only some recorders set it, and the rest must not get it.
+        self.assertNotIn("START_BLOCK", shared)
 
     def test_the_shared_env_file_leaves_the_databento_dataset_to_each_unit(self) -> None:
         names = {"EQUS.MINI": "databento", "XNAS.BASIC": "databento-xnasb"}
@@ -1537,7 +1552,7 @@ class DeploymentServicesTests(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(script)],
                 env={
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "MONTE_STATS_DATE": "2026-10-15",
                     "MARKET_DATA_SEGMENTS_DATABASE_URL": "postgresql://example",
                 },
@@ -1601,7 +1616,11 @@ class DeploymentServicesTests(unittest.TestCase):
     def _run_stats_job(self, script: Path, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(script)],
-            env={"PATH": "/usr/bin:/bin", "MONTE_STATS_DATE": "2026-10-15", **env},
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "MONTE_STATS_DATE": "2026-10-15",
+                **env,
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -1962,6 +1981,7 @@ class SegmentCompactionDeploymentTests(unittest.TestCase):
         self.assertIn("Environment=MARKET_DATA_SEGMENT_SPOOL=/data/monte-compaction-spool", unit)
         self.assertIn("Environment=AVRO_ZSTD_LEVEL=3", unit)
         self.assertNotIn("/data/monte-segment-spool", unit)
+        self.assertNotIn("MARKET_DATA_SEGMENT_SPOOL", env_example(config))
         with TemporaryDirectory() as tmp:
             written = generate_deployment(config, tmp)
             path = Path(tmp) / "systemd" / "monte-segment-compactor.service"
@@ -2157,6 +2177,17 @@ class CpuIsolationTests(unittest.TestCase):
         )
         errors = self.errors(self.config(None, [by_hand]))
         self.assertTrue(any("sets MARKET_DATA_PIN_CPU" in e for e in errors), errors)
+
+    def test_every_recorder_listed_as_busy_polling_reads_the_settings(self) -> None:
+        from monte.deployment.cpu_isolation import BUSY_POLL_RECORDERS
+
+        bins = self.REPO_ROOT / "crates/market_data_recorder/src/bin"
+        on_the_feed_thread = {
+            path.stem
+            for path in bins.glob("*_recorder.rs")
+            if "feed_thread::run(" in path.read_text(encoding="utf-8")
+        }
+        self.assertEqual(on_the_feed_thread ^ BUSY_POLL_RECORDERS, set())
 
     def test_malformed_settings_are_refused_when_read(self) -> None:
         for bad in ("7", True, -1):
