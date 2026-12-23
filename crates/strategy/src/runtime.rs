@@ -12,7 +12,7 @@ use monte_config::{
     PriceChangeMode, QuoterConfig, StrategyConfig,
 };
 use monte_core::venue_capabilities::venue_capabilities_for_instrument;
-use monte_core::{ActorId, BookEvent, InstrumentId, Side, SignalId, StrategyId};
+use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
 use monte_signals::{SignalNotification, SignalSnapshot};
 use serde_json::{Map, Value};
@@ -967,88 +967,94 @@ impl StrategyRuntime {
             if exposure <= max_short_position + slack {
                 continue;
             }
-            let mut excess = exposure - max_short_position;
-            // Sells already pending cancel are counted in `working_sell`, so
-            // credit them first to avoid canceling extra healthy resting sells.
-            for slot in self
-                .actors
-                .iter()
-                .filter(|slot| slot.instrument == instrument)
-            {
-                for order in slot.resting_orders.iter().filter(|order| {
-                    order.side == Side::Sell
-                        && order.status == ActorOrderStatus::PendingCancel
-                        && order.modify_group != Some(ModifyGroup::AwaitingFill)
-                }) {
-                    excess -= order.remaining_quantity;
+            // Model existing cancel intents in execution order. A side cancel
+            // chooses the oldest still-cancelable order, so a later explicit
+            // cancel for that same order does not free another order.
+            let mut canceled = vec![BTreeSet::<InternalOrderId>::new(); self.actors.len()];
+            for (slot_index, slot) in self.actors.iter().enumerate() {
+                if slot.instrument != instrument {
+                    continue;
                 }
-            }
-            if excess <= slack {
-                continue;
-            }
-            for slot in self
-                .actors
-                .iter()
-                .filter(|slot| slot.instrument == instrument)
-            {
-                let mut side_cancel_remaining = intents.iter().any(|intent| {
-                    matches!(
-                        intent,
+                for intent in intents.iter() {
+                    match intent {
                         OrderIntent::Cancel {
                             actor_id,
                             instrument: intent_instrument,
                             side: Side::Sell,
-                        } if actor_id == slot.actor.id() && intent_instrument == &instrument
-                    )
-                });
-                let all_canceled = intents.iter().any(|intent| {
-                    matches!(
-                        intent,
+                        } if actor_id == slot.actor.id() && intent_instrument == &instrument => {
+                            if let Some(order) = slot.resting_orders.iter().find(|order| {
+                                cancelable_sell(slot, order)
+                                    && !canceled[slot_index].contains(&order.internal_order_id)
+                            }) {
+                                canceled[slot_index].insert(order.internal_order_id.clone());
+                            }
+                        }
+                        OrderIntent::CancelOrder {
+                            actor_id,
+                            instrument: intent_instrument,
+                            internal_order_id,
+                        } if actor_id == slot.actor.id() && intent_instrument == &instrument => {
+                            if slot.resting_orders.iter().any(|order| {
+                                &order.internal_order_id == internal_order_id
+                                    && cancelable_sell(slot, order)
+                            }) {
+                                canceled[slot_index].insert(internal_order_id.clone());
+                            }
+                        }
                         OrderIntent::CancelAllForActor {
                             actor_id,
                             instrument: intent_instrument,
-                        } if actor_id == slot.actor.id() && intent_instrument == &instrument
-                    )
-                });
+                        } if actor_id == slot.actor.id() && intent_instrument == &instrument => {
+                            canceled[slot_index].extend(
+                                slot.resting_orders
+                                    .iter()
+                                    .filter(|order| cancelable_sell(slot, order))
+                                    .map(|order| order.internal_order_id.clone()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if short_exposure(
+                position,
+                working_sells_after_cancels(&self.actors, &instrument, &canceled),
+            ) <= max_short_position + slack
+            {
+                continue;
+            }
+            for (slot_index, slot) in self.actors.iter().enumerate() {
+                if slot.instrument != instrument {
+                    continue;
+                }
                 for order in slot
                     .resting_orders
                     .iter()
-                    .filter(|order| order.side == Side::Sell)
+                    .filter(|order| cancelable_sell(slot, order))
                 {
-                    if excess <= slack {
-                        break;
-                    }
-                    let cancelable = order.status == ActorOrderStatus::Resting
-                        || (order.status == ActorOrderStatus::PendingSubmit
-                            && slot.can_cancel_pending_submit);
-                    if !cancelable {
+                    if canceled[slot_index].contains(&order.internal_order_id) {
                         continue;
                     }
-                    let already_canceled = all_canceled
-                        || intents.iter().any(|intent| {
-                            matches!(
-                                intent,
-                                OrderIntent::CancelOrder {
-                                    internal_order_id,
-                                    ..
-                                } if internal_order_id == &order.internal_order_id
-                            )
-                        });
-                    if already_canceled {
-                        excess -= order.remaining_quantity;
-                        continue;
-                    }
-                    if side_cancel_remaining {
-                        side_cancel_remaining = false;
-                        excess -= order.remaining_quantity;
-                        continue;
-                    }
+                    canceled[slot_index].insert(order.internal_order_id.clone());
                     intents.push(OrderIntent::CancelOrder {
                         actor_id: slot.actor.id().clone(),
                         instrument: instrument.clone(),
                         internal_order_id: order.internal_order_id.clone(),
                     });
-                    excess -= order.remaining_quantity;
+                    if short_exposure(
+                        position,
+                        working_sells_after_cancels(&self.actors, &instrument, &canceled),
+                    ) <= max_short_position + slack
+                    {
+                        break;
+                    }
+                }
+                if short_exposure(
+                    position,
+                    working_sells_after_cancels(&self.actors, &instrument, &canceled),
+                ) <= max_short_position + slack
+                {
+                    break;
                 }
             }
         }
@@ -1194,6 +1200,37 @@ impl StrategyRuntime {
 /// reaches a confirmed terminal state.
 fn working_sell_quantity_of(orders: &[RestingOrder]) -> f64 {
     open_quantity_of(orders, Side::Sell)
+}
+
+fn cancelable_sell(slot: &ActorSlot, order: &RestingOrder) -> bool {
+    order.side == Side::Sell
+        && (order.status == ActorOrderStatus::Resting
+            || (order.status == ActorOrderStatus::PendingSubmit && slot.can_cancel_pending_submit))
+}
+
+fn working_sells_after_cancels(
+    slots: &[ActorSlot],
+    instrument: &InstrumentId,
+    canceled: &[BTreeSet<InternalOrderId>],
+) -> f64 {
+    slots
+        .iter()
+        .zip(canceled)
+        .filter(|(slot, _)| &slot.instrument == instrument)
+        .map(|(slot, canceled)| {
+            let remaining = slot
+                .resting_orders
+                .iter()
+                .filter(|order| {
+                    !canceled.contains(&order.internal_order_id)
+                        && !(order.status == ActorOrderStatus::PendingCancel
+                            && order.modify_group != Some(ModifyGroup::AwaitingFill))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            working_sell_quantity_of(&remaining) + slot.in_flight_ioc.sell
+        })
+        .sum()
 }
 
 fn clamp_to_rules(remaining: f64, price: f64, rules: &OrderSizeRules) -> Option<f64> {
@@ -1508,9 +1545,7 @@ fn iteration_limits(
     if !(extra >= 0.0) {
         return Err(invalid(widen, "must be non-negative"));
     }
-    Ok(monte_actors::IterationLimits::quoter(
-        full_at, limit, extra,
-    ))
+    Ok(monte_actors::IterationLimits::quoter(full_at, limit, extra))
 }
 
 fn projector_owner(config: &GlobalPositionProjectorConfig, index: usize) -> String {

@@ -8978,6 +8978,176 @@ fn cancel_excess_short_sells_credits_pending_cancel_sells() {
 }
 
 #[test]
+fn cancel_excess_short_sells_credits_shared_pending_cancels_once() {
+    struct QuietActor(ActorId);
+    impl monte_actors::Actor for QuietActor {
+        fn id(&self) -> &ActorId {
+            &self.0
+        }
+        fn on_signal_update(&self, _ctx: &monte_actors::ActorContext) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+        fn on_signal_valid_update(&self, _ctx: &monte_actors::ActorContext) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+        fn on_order_event(
+            &self,
+            _ctx: &monte_actors::ActorContext,
+            _event: &monte_actors::ActorOrderEvent,
+        ) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+    }
+
+    let instrument = InstrumentId::from("KURU2.MONUSDC");
+    let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+    state.max_short_position = Some(10.0);
+    let mut runtime = StrategyRuntime::new(state);
+    runtime.set_position_for_instrument(instrument.clone(), -5.0);
+    runtime.add_actor(
+        ActorSlot::new(
+            Box::new(QuietActor(ActorId::from("Custom:q1"))),
+            "Midpoint:fair",
+            instrument.clone(),
+            0.01,
+        )
+        .with_resting_orders(vec![
+            RestingOrder {
+                internal_order_id: InternalOrderId::from("s-parent"),
+                side: Side::Sell,
+                price: 100.1,
+                remaining_quantity: 5.0,
+                filled_quantity: 0.0,
+                status: ActorOrderStatus::PendingCancel,
+                parent_internal_order_id: None,
+                modify_group: Some(monte_actors::ModifyGroup::Shared(InternalOrderId::from(
+                    "s-parent",
+                ))),
+            },
+            RestingOrder {
+                internal_order_id: InternalOrderId::from("s-child"),
+                side: Side::Sell,
+                price: 100.2,
+                remaining_quantity: 5.0,
+                filled_quantity: 0.0,
+                status: ActorOrderStatus::PendingCancel,
+                parent_internal_order_id: Some(InternalOrderId::from("s-parent")),
+                modify_group: Some(monte_actors::ModifyGroup::Shared(InternalOrderId::from(
+                    "s-parent",
+                ))),
+            },
+            RestingOrder {
+                internal_order_id: InternalOrderId::from("s-independent"),
+                side: Side::Sell,
+                price: 100.3,
+                remaining_quantity: 10.0,
+                filled_quantity: 0.0,
+                status: ActorOrderStatus::Resting,
+                parent_internal_order_id: None,
+                modify_group: None,
+            },
+        ]),
+    );
+    let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
+    let books = BTreeMap::from([(
+        instrument.clone(),
+        BookEvent::new(
+            instrument.clone(),
+            vec![BookLevel::new(99.9, 100.0)],
+            vec![BookLevel::new(100.1, 100.0)],
+        ),
+    )]);
+
+    let intents = runtime.collect_actor_intents_from_snapshots(&fair_values, &books);
+    assert_eq!(
+        intents,
+        vec![OrderIntent::CancelOrder {
+            actor_id: ActorId::from("Custom:q1"),
+            instrument,
+            internal_order_id: InternalOrderId::from("s-independent"),
+        }]
+    );
+}
+
+#[test]
+fn cancel_excess_short_sells_accounts_for_side_cancel_before_order_cancel() {
+    let instrument = InstrumentId::from("KURU2.MONUSDC");
+    let actor_id = ActorId::from("Custom:q1");
+    let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+    state.max_short_position = Some(2.0);
+    let mut runtime = StrategyRuntime::new(state);
+    runtime.set_position_for_instrument(instrument.clone(), -1.0);
+    runtime.add_actor(
+        ActorSlot::new(
+            Box::new(StaticIntentActor::new(
+                "Custom:q1",
+                vec![
+                    OrderIntent::Cancel {
+                        actor_id: actor_id.clone(),
+                        instrument: instrument.clone(),
+                        side: Side::Sell,
+                    },
+                    OrderIntent::CancelOrder {
+                        actor_id: actor_id.clone(),
+                        instrument: instrument.clone(),
+                        internal_order_id: InternalOrderId::from("s-1"),
+                    },
+                ],
+            )),
+            "Midpoint:fair",
+            instrument.clone(),
+            0.01,
+        )
+        .with_resting_orders(
+            ["s-1", "s-2", "s-3"]
+                .into_iter()
+                .map(|id| RestingOrder {
+                    internal_order_id: InternalOrderId::from(id),
+                    side: Side::Sell,
+                    price: 100.1,
+                    remaining_quantity: 1.0,
+                    filled_quantity: 0.0,
+                    status: ActorOrderStatus::Resting,
+                    parent_internal_order_id: None,
+                    modify_group: None,
+                })
+                .collect(),
+        ),
+    );
+    let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
+    let books = BTreeMap::from([(
+        instrument.clone(),
+        BookEvent::new(
+            instrument.clone(),
+            vec![BookLevel::new(99.9, 100.0)],
+            vec![BookLevel::new(100.1, 100.0)],
+        ),
+    )]);
+
+    let intents = runtime.collect_actor_intents_from_snapshots(&fair_values, &books);
+    assert_eq!(
+        intents,
+        vec![
+            OrderIntent::Cancel {
+                actor_id: actor_id.clone(),
+                instrument: instrument.clone(),
+                side: Side::Sell,
+            },
+            OrderIntent::CancelOrder {
+                actor_id: actor_id.clone(),
+                instrument: instrument.clone(),
+                internal_order_id: InternalOrderId::from("s-1"),
+            },
+            OrderIntent::CancelOrder {
+                actor_id,
+                instrument,
+                internal_order_id: InternalOrderId::from("s-2"),
+            },
+        ]
+    );
+}
+
+#[test]
 fn batch_quote_hold_requires_current_orders_position_mode_and_valuation() {
     let order = |side, price| RestingOrder {
         internal_order_id: InternalOrderId::from(format!("resting-{price}")),
