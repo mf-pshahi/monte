@@ -546,7 +546,7 @@ impl LiveVenue for MultiLiveVenue {
         if !kuru2 || !has_kuru_trade_order(packet) {
             return Ok(Vec::new());
         }
-        let orders: Vec<&LiveOrder> = runner.engine.order_manager.orders().values().collect();
+        let orders: Vec<&LiveOrder> = runner.engine.order_manager.ordered_values().collect();
         let matched = kuru_market_data_order_fills(packet, &orders)
             .map_err(|error| CliError::Live(format!("{error:?}")))?;
         if matched.is_empty() {

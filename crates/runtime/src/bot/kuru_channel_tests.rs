@@ -309,6 +309,7 @@ fn kuru2_ignores_proposed_channel_fills_and_waits_for_slot_confirmer_on_default_
             instrument: InstrumentId::from(KURU2),
             channel: channel.to_owned(),
             market_type: None,
+            source_sequence: None,
             publisher_sequence: None,
             publisher_session_id: None,
             event_ts_ns: Some(ts),
