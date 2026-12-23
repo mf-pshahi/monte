@@ -123,12 +123,12 @@ pub fn open_quantity_of(orders: &[RestingOrder], side: Side) -> f64 {
         let mut pending = 0.0;
         for order in side_orders() {
             let id = match &order.modify_group {
-                Some(ModifyGroup::Shared(root)) => root,
+                Some(ModifyGroup::Shared(root)) => root.as_str(),
                 Some(ModifyGroup::AwaitingFill) => {
                     pending += order.remaining_quantity;
                     continue;
                 }
-                None => &order.internal_order_id,
+                None => order.internal_order_id.as_str(),
             };
             let largest = groups.entry(id).or_insert(0.0_f64);
             *largest = largest.max(order.remaining_quantity);
