@@ -291,6 +291,12 @@ impl ExecutionVenue for MultiLiveVenue {
             .collect()
     }
 
+    fn poll_funding(&mut self) -> Vec<monte_execution::FundingPayment> {
+        self.venues_mut()
+            .flat_map(|slot| slot.venue().poll_funding())
+            .collect()
+    }
+
     /// Every venue's health, naming the one that failed. During shutdown a
     /// failed venue is set aside instead, so the others can still be drained.
     fn check_health(&mut self) -> Result<(), ExecutionError> {
@@ -615,6 +621,13 @@ impl LiveVenue for MultiLiveVenue {
         &mut self,
         unresolved: Option<&BTreeSet<InstrumentId>>,
     ) -> Result<Option<String>, CliError> {
+        // A slow placement confirmation on one market must not delay
+        // the start of another worker's final sweep.
+        for slot in self.venues_mut() {
+            if let LiveVenueSlot::Worker(venue) = slot {
+                venue.inner_mut().request_verified_shutdown();
+            }
+        }
         let mut swept = Vec::new();
         let mut errors = Vec::new();
         for venue in &mut self.venues {
@@ -725,7 +738,7 @@ pub(super) fn live_runtime(
     let mut starting_positions = BTreeMap::new();
     let mut order_rules = BTreeMap::new();
     let mut shutdown_grace = Duration::ZERO;
-    for venue_config in &config.venues {
+    for (index, venue_config) in config.venues.iter().enumerate() {
         let instrument = venue_config
             .instrument()
             .cloned()
@@ -750,6 +763,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Kraken(_)
             | VenueConfig::Lighter(_)
             | VenueConfig::Okx(_)
+            | VenueConfig::Phoenix(_)
             | VenueConfig::Based(_)
             | VenueConfig::Binance(_)
             | VenueConfig::Bitget(_)
@@ -762,7 +776,8 @@ pub(super) fn live_runtime(
             | VenueConfig::Kalshi(_)
             | VenueConfig::Univ3(_)
             | VenueConfig::Univ4(_) => {
-                let (venue, grace, rules) = build_worker_live_venue(venue_config)?;
+                let (venue, grace, rules) =
+                    build_worker_live_venue(venue_config, &config.venues[index + 1..])?;
                 (LiveVenueSlot::Worker(Box::new(venue)), rules, grace, None)
             }
         };
@@ -949,6 +964,11 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .push(venue);
                 format!("ondo:api:{}", account.fingerprint())
             }
+            VenueConfig::Phoenix(_) => {
+                let authority = crate::phoenix::phoenix_authority(venue)
+                    .map_err(|error| CliError::Live(format!("Phoenix: {error}")))?;
+                format!("solana:{authority}")
+            }
             VenueConfig::Qfex(qfex) => {
                 let creds = crate::qfex::qfex_credentials(qfex)
                     .map_err(|error| CliError::Live(format!("QFEX: {error}")))?;
@@ -970,6 +990,20 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     by_address.entry(sub_key).or_default().push(venue);
                 }
                 format!("kalshi:api:{key_fp}")
+            }
+            VenueConfig::Lighter(lighter) => {
+                strategy_key::from_env_named(venue.private_key_env())
+                    .map_err(|error| CliError::Live(format!("Lighter: {error}")))?;
+                let account = crate::lighter::lighter_account(lighter)
+                    .map_err(|error| CliError::Live(format!("Lighter: {error}")))?;
+                // Lighter numbers an account's API keys, and each has its own nonces.
+                let key = |index: u8| format!("lighter:account:{account}:key:{index}");
+                if let Some(taker) = lighter.taker_key() {
+                    by_address.entry(key(taker.api_key_index)).or_default().push(venue);
+                }
+                let index = crate::lighter::lighter_api_key_index(lighter)
+                    .map_err(|error| CliError::Live(format!("Lighter: {error}")))?;
+                key(index)
             }
             VenueConfig::Hyperliquid(hl) => {
                 let signer_addr = strategy_key::from_env_named(venue.private_key_env())
@@ -1042,6 +1076,9 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                             "account_id"
                         }
                         VenueConfig::Qfex(qfex) => qfex.api_key_env(),
+                        VenueConfig::Phoenix(phoenix) if phoenix.keypair_path.is_some() => {
+                            "keypair_path"
+                        }
                         VenueConfig::Kalshi(_) if address.starts_with("kalshi:subaccount:") => {
                             "subaccount"
                         }

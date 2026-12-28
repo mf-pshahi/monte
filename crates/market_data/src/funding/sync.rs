@@ -3,15 +3,21 @@ use crate::avro_files::{require_segment_spool, write_segment_spool_event};
 use anyhow::{anyhow, bail};
 use apache_avro::{Schema, Writer};
 use monte_venues::{
-    aftermath_perps::definition as af, atlas, based, binance, bitget, bybit, cdc, extended, gate,
+    aftermath_perps::definition as af,
+    atlas, based, binance, bitget, bybit, cdc, extended, gate,
+    hellotrade::{self, HelloTradeNetwork},
     hyperliquid, kalshi, kucoin, lighter, okx, qfex, travix,
 };
+mod forward_fill;
 mod history;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, env, fs, time::Duration};
 
 const MS: u64 = 1_000_000;
+// How far apart a stock's dividend and the regular Binance settlement may be.
+// They were 1 to 11 ms apart through June 2026 and about a second since.
+const BINANCE_DIVIDEND_MAX_DELAY: u64 = 10 * SECOND;
 
 #[derive(Debug, Deserialize)]
 struct Market {
@@ -33,7 +39,7 @@ impl Market {
         ensure!(is_perp_instrument(id), "expected a perpetual instrument");
         let suffix = match venue {
             "BINANCE" | "BYBIT" | "BASED" | "BITGET" => ("P", ""),
-            "HYPERLIQUID" if !symbol.contains('.') => ("USDCP", ""),
+            "HELLOTRADE" | "HYPERLIQUID" if !symbol.contains('.') => ("USDCP", ""),
             "OKX" => ("USDTP", "-USDT-SWAP"),
             "GATE" => ("USDTP", "_USDT"),
             "QFEX" => ("USDP", "-USD"),
@@ -51,12 +57,19 @@ impl Market {
         })
     }
 
-    async fn definition(&self, http: &Client) -> Result<(Value, Option<u64>)> {
+    async fn definition(
+        &self,
+        http: &Client,
+        segment: Option<&Path>,
+    ) -> Result<(Value, Option<u64>)> {
         let symbol = self.native.clone();
         ensure!(
             !symbol.is_empty() && !symbol.contains('/') && symbol != "." && symbol != "..",
             "invalid native ID"
         );
+        if let Some(path) = segment {
+            return Ok((self.hellotrade_definition(path)?, None));
+        }
         let definition = match self.venue.as_str() {
             "BINANCE" => one_definition(
                 binance::fetch_definitions(
@@ -78,6 +91,13 @@ impl Market {
                         category: bybit::Category::Linear,
                         symbol,
                     }],
+                )
+                .await,
+            ),
+            "HELLOTRADE" => one_definition(
+                hellotrade::market::fetch_definitions(
+                    HelloTradeNetwork::Mainnet.market_data_url(),
+                    &[symbol],
                 )
                 .await,
             ),
@@ -350,6 +370,55 @@ fn next_kalshi_settlement(last_ns: u64, hours: u64) -> Result<u64> {
         .try_into()?)
 }
 
+// Binance's history is taken as complete. It adds hourly settlements before a
+// stock's dividend and occasionally skips a regular one, so an unusual interval
+// does not mean a row is missing. Only withhold days it may still be publishing.
+fn binance_uncovered_days(rows: &[Settlement], start: u64, end: u64) -> Result<BTreeSet<u64>> {
+    let first = rows.first().context("no funding settlements returned")?;
+    ensure!(
+        first.timestamp_ns < start + DAY,
+        "missing initial funding history"
+    );
+    let slot = |row: &Settlement| (row.timestamp_ns + HOUR / 2) / HOUR;
+    let mut last = first;
+    // The longest interval in the past day. The hourly settlements before a
+    // dividend do not mean that another is due an hour after it.
+    let mut step = None;
+    let past_day = slot(rows.last().unwrap()).saturating_sub(24);
+    for row in &rows[1..] {
+        // A stock's dividend settles next to a regular payment. A second row
+        // with the same rate is more likely a repeated settlement.
+        if row.timestamp_ns.saturating_sub(last.timestamp_ns) <= BINANCE_DIVIDEND_MAX_DELAY
+            && row.funding_rate != last.funding_rate
+        {
+            continue;
+        }
+        let hours = slot(row).saturating_sub(slot(last));
+        ensure!(
+            hours > 0,
+            "duplicate or unordered funding at {}",
+            last.timestamp_ns
+        );
+        if slot(row) > past_day {
+            step = step.max(Some(hours.min(8)));
+        }
+        last = row;
+    }
+    let step = step.unwrap_or(8);
+    let due = (slot(last) / step + 1) * step * HOUR;
+    let last_day = slot(last) * HOUR / DAY * DAY;
+    // A finished day is final once a later settlement shows that Binance has
+    // published past its end. The current day needs every settlement due so far.
+    let from = if last_day + DAY <= end {
+        last_day
+    } else if end > due {
+        due / DAY * DAY
+    } else {
+        return Ok(BTreeSet::new());
+    };
+    Ok((from..end).step_by(DAY as usize).collect())
+}
+
 // Other venues can change cadence over time. Never extrapolate today's
 // observed interval over their history.
 fn uncovered_days(
@@ -419,18 +488,6 @@ fn uncovered_days(
     Ok(gaps)
 }
 
-// QFEX emits hourly buckets with the preceding observation carried
-// forward, including across outages. An unchanged nonzero rate could
-// charge a position repeatedly. Withhold the ambiguous day even though
-// the rate could also have rounded to the same value twice.
-fn withhold_forward_fills(rows: &[Settlement], gaps: &mut BTreeSet<u64>) {
-    for pair in rows.windows(2) {
-        if pair[0].funding_rate != 0. && pair[0].funding_rate == pair[1].funding_rate {
-            gaps.insert(pair[1].timestamp_ns / DAY * DAY);
-        }
-    }
-}
-
 fn publish(
     dir: &Path,
     definition: &Value,
@@ -490,8 +547,8 @@ struct Job {
 }
 
 impl Job {
-    async fn sync(&self, market: &Market) -> Result<()> {
-        let (definition, fixed_hours) = market.definition(&self.http).await?;
+    async fn sync(&self, market: &Market, segment: Option<&Path>) -> Result<()> {
+        let (definition, fixed_hours) = market.definition(&self.http, segment).await?;
         self.sync_history(market, &definition, fixed_hours, |from, until| {
             market.history(&self.http, &definition, from, until)
         })
@@ -587,9 +644,17 @@ impl Job {
             if day == 0 {
                 day = first / DAY * DAY;
             }
-            let mut gaps = uncovered_days(fixed_hours, &rows, day, until)?;
+            let mut gaps = if market.venue == "BINANCE" {
+                binance_uncovered_days(&rows, day, until)?
+            } else {
+                uncovered_days(fixed_hours, &rows, day, until)?
+            };
             if market.venue == "QFEX" {
-                withhold_forward_fills(&rows, &mut gaps);
+                let has_rate = |hour| async move {
+                    let rows = market.history(&self.http, &Value::Null, hour, hour + HOUR);
+                    Ok(!rows.await?.is_empty())
+                };
+                gaps.extend(forward_fill::carried_days(&rows, day, to, has_rate).await?);
             }
             // A rolling history limit can cut through the first UTC day.
             // Do not attest coverage of the hours preceding the first rate.
@@ -693,23 +758,24 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
     let arg = |key: &str| {
-        args.windows(2)
-            .find(|a| a[0] == key)
-            .map(|a| a[1].as_str())
+        args[1..]
+            .chunks_exact(2)
+            .find(|pair| pair[0] == key)
+            .map(|pair| pair[1].as_str())
             .with_context(|| format!("missing {key}"))
     };
+    let segment = arg("--hellotrade-segment").ok().map(Path::new);
     let explicit = args.len() > 1;
     if explicit {
         let keys: Vec<_> = args[1..].iter().step_by(2).map(String::as_str).collect();
+        let required = keys.len() - usize::from(segment.is_some());
         ensure!(
             args.len() == 1 + keys.len() * 2
                 && keys.contains(&"--start-ns")
                 && keys.contains(&"--end-ns")
-                && ((keys.len() == 3 && keys.contains(&"--instrument"))
-                    || (keys.len() == 4
-                        && keys.contains(&"--venue")
-                        && keys.contains(&"--native"))),
-            "usage: funding_sync [ (--instrument ID | --venue VENUE --native SYMBOL) --start-ns NS --end-ns NS ]"
+                && ((required == 3 && keys.contains(&"--instrument"))
+                    || (required == 4 && keys.contains(&"--venue") && keys.contains(&"--native"))),
+            "usage: funding_sync [ (--instrument ID | --venue VENUE --native SYMBOL) [--hellotrade-segment PATH] --start-ns NS --end-ns NS ]"
         );
     }
     let markets: Vec<Market> = if explicit {
@@ -742,7 +808,7 @@ pub async fn run() -> Result<()> {
     };
     let mut failed = 0;
     for market in markets {
-        if let Err(error) = job.sync(&market).await {
+        if let Err(error) = job.sync(&market, segment).await {
             eprintln!("{market:?}: {error:#}");
             failed += 1;
         }
@@ -818,6 +884,10 @@ mod tests {
         let check = |hours: &[u64], end| check_interval(None, hours, end);
         assert!(check(&[0, 8, 16, 20, 24, 25, 26], 26).unwrap().is_empty());
         assert!(check(&[16, 24, 32], 36).unwrap().is_empty());
+        // A cached hourly response must not certify the current day until
+        // the newest settlement appears.
+        assert_eq!(check(&[7, 8, 9], 10).unwrap(), BTreeSet::from([DAY]));
+        assert!(check(&[7, 8, 9, 10], 10).unwrap().is_empty());
         assert_eq!(check(&[0, 1, 3, 4], 4).unwrap(), BTreeSet::from([DAY]));
         // At 00:05 we cannot yet tell whether 23:00 was skipped. The next
         // settlement either confirms the gap or establishes a two-hour cadence.
@@ -904,6 +974,133 @@ mod tests {
                     "{ticker} at {now}h, day {day}"
                 );
             }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn binance_withholds_only_days_it_may_still_be_publishing() {
+        let rows = |hours: &[u64]| -> Vec<Settlement> {
+            hours
+                .iter()
+                .map(|h| Settlement {
+                    timestamp_ns: DAY + h * HOUR + MS,
+                    funding_rate: 0.0,
+                    reference_price: Some(100.0),
+                })
+                .collect()
+        };
+        // The collector runs 20 minutes past the hour.
+        let withheld = |rows: &[Settlement], hour: u64| -> Vec<u64> {
+            binance_uncovered_days(rows, DAY, DAY + hour * HOUR + 20 * 60 * SECOND)
+                .unwrap()
+                .into_iter()
+                .map(|day| day / DAY - 1)
+                .collect()
+        };
+        // SPYUSDT paid a dividend this way at 01:00 UTC on 2026-12-18.
+        let mut dividend = rows(&[0, 8, 16, 21, 22, 23, 24, 25, 32, 40, 48]);
+        let mut special = dividend[7].clone();
+        special.timestamp_ns += SECOND;
+        special.funding_rate = -0.00326173;
+        dividend.insert(8, special);
+        // A market on a four-hour schedule with no settlement at 04:00.
+        let skipped = rows(&[0, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]);
+        for history in [&dividend, &skipped] {
+            assert!(withheld(history, 48).is_empty());
+        }
+        // No hourly run holds back the current day around a dividend.
+        for hour in 0..=48 {
+            let end = DAY + hour * HOUR + 20 * 60 * SECOND;
+            let published = &dividend[..dividend.partition_point(|r| r.timestamp_ns < end)];
+            assert!(withheld(published, hour).is_empty(), "{hour}:20");
+        }
+        // The first day is final once the midnight settlement is published.
+        assert_eq!(withheld(&rows(&[0, 8, 16]), 24), [0, 1]);
+        assert!(withheld(&rows(&[0, 8, 16, 24]), 24).is_empty());
+        // The current day waits for a settlement that is due.
+        assert_eq!(withheld(&rows(&[0, 8, 16, 24]), 32), [1]);
+        assert_eq!(withheld(&rows(&[0, 4]), 8), [0]);
+        assert!(withheld(&rows(&[0, 4]), 7).is_empty());
+    }
+
+    #[tokio::test]
+    async fn binance_dividends_are_archived_beside_the_regular_rate() -> Result<()> {
+        let root = env::temp_dir().join(format!(
+            "monte-funding-{}",
+            crate::avro_files::spool_event_id()?
+        ));
+        let job = Job {
+            root: root.clone(),
+            http: Client::new(),
+            now: 3 * DAY + HOUR,
+            range: None,
+            spool: None,
+        };
+        // AAPLUSDT paid $0.27 a share this way on 2026-08-10.
+        let rows = [
+            (DAY, 0.0),
+            (DAY + 8 * HOUR, 0.0),
+            (DAY + 16 * HOUR, 0.0),
+            (2 * DAY + 2 * MS, 0.0),
+            (2 * DAY + 1001 * MS, -0.00086386),
+            (2 * DAY + 8 * HOUR, 0.0),
+            (2 * DAY + 16 * HOUR, 0.0),
+            (3 * DAY, 0.0),
+        ]
+        .map(|(timestamp_ns, funding_rate)| Settlement {
+            timestamp_ns,
+            funding_rate,
+            reference_price: Some(312.55),
+        });
+        let sync = |native: &str, rows: Vec<Settlement>| {
+            let market = Market {
+                venue: "BINANCE".into(),
+                native: native.into(),
+            };
+            let definition = json!({"instrument": "BINANCE.AAPLUSDTP"});
+            let job = &job;
+            async move {
+                job.sync_history(&market, &definition, None, |_, _| {
+                    std::future::ready(Ok(rows.clone()))
+                })
+                .await
+            }
+        };
+        sync("AAPLUSDT", rows.to_vec()).await?;
+        let day = path(&root.join("binance/usdm/funding/AAPLUSDT"), 2 * DAY, true);
+        assert_eq!(
+            read(&day, "BINANCE.AAPLUSDTP", 2 * DAY, 3 * DAY)?,
+            rows[3..7]
+        );
+        // Only a row with another rate up to 10 s after the first can be a
+        // dividend. Any other second row is still an error, and an archive
+        // cannot hold two rows at one timestamp.
+        let dividend = -0.00239112;
+        for (delay_ms, rate, accepted) in [
+            (0, dividend, false),
+            (1, dividend, true),
+            (8, dividend, true),
+            (1001, dividend, true),
+            (10_000, dividend, true),
+            (10_001, dividend, false),
+            (20 * 60 * 1000, dividend, false),
+            (0, rows[0].funding_rate, false),
+            (8, rows[0].funding_rate, false),
+            (1001, rows[0].funding_rate, false),
+        ] {
+            let mut repeated = rows.to_vec();
+            let mut second = rows[0].clone();
+            second.timestamp_ns += delay_ms * MS;
+            second.funding_rate = rate;
+            repeated.insert(1, second);
+            let result = sync(&format!("DELAY{delay_ms}_{rate}"), repeated).await;
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{delay_ms} ms at {rate}: {result:?}"
+            );
         }
         fs::remove_dir_all(root)?;
         Ok(())

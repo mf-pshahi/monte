@@ -900,8 +900,10 @@ fn trigger_type_text(trigger_type: ActionTriggerType) -> &'static str {
         ActionTriggerType::Shutdown => "shutdown",
         ActionTriggerType::StaleFeed => "stale_feed",
         ActionTriggerType::CrossedBook => "crossed_book",
+        ActionTriggerType::UnseededFeed => "unseeded_feed",
         ActionTriggerType::FeedGap => "feed_gap",
         ActionTriggerType::Funding => "funding",
+        ActionTriggerType::Yield => "yield",
         ActionTriggerType::PnlMarkResume => "pnl_mark_resume",
         ActionTriggerType::TradingHours => "trading_hours",
         ActionTriggerType::FeedHoldReleased => "feed_hold_released",
@@ -951,10 +953,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn streaming_csv_writer_writes_actions_and_order_responses() {
-        let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
-        let action = ActionRecord {
+    fn submit_action() -> ActionRecord {
+        ActionRecord {
             timestamp: 100,
             lifecycle_timestamps: ActionLifecycleTimestamps::default(),
             strategy_id: StrategyId::from("Strategy:s"),
@@ -986,7 +986,29 @@ mod tests {
                 best_ask_quantity: Some(20.0),
             },
             top_level_signals: Vec::new(),
-        };
+        }
+    }
+
+    fn accepted_response(
+        action: &ActionRecord,
+        bbo: Option<BboRecord>,
+        timing: ResponseLifecycleTimestamps,
+    ) -> PostTradeResponseRecord {
+        PostTradeResponseRecord::Accepted {
+            timestamp: 101,
+            prod_strategy_id: action.prod_strategy_id,
+            internal_order_id: action.internal_order_id.as_ref().unwrap().to_string(),
+            venue_order_id: "venue-1".to_owned(),
+            transaction_hash: Some("0xsubmit".to_owned()),
+            bbo,
+            timing,
+        }
+    }
+
+    #[test]
+    fn streaming_csv_writer_writes_actions_and_order_responses() {
+        let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
+        let action = submit_action();
 
         writer
             .write_record(PostTradeRecord::Action(action.clone()))
@@ -1176,58 +1198,22 @@ mod tests {
     #[test]
     fn response_csv_uses_explicit_response_bbo() {
         let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
-        let action = ActionRecord {
-            timestamp: 100,
-            lifecycle_timestamps: ActionLifecycleTimestamps::default(),
-            strategy_id: StrategyId::from("Strategy:s"),
-            prod_strategy_id: 42,
-            actor_id: ActorId::from("Quoter:q"),
-            actor_type: "Quoter".to_owned(),
-            strategy_mode: RecordStrategyMode::Normal,
-            action_type: ActionType::Submit,
-            trigger_type: ActionTriggerType::MarketData,
-            market_data_trigger: None,
-            internal_order_id: Some(InternalOrderId::from("Strategy:s|Quoter:q|buy|1")),
-            venue_order_id: None,
-            parent_internal_order_id: None,
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
-            side: Side::Buy,
-            price: Some(99.98),
-            quantity: Some(1000.0),
-            order_type: Some(OrderType::Limit),
-            time_in_force: Some(TimeInForce::Gtc),
-            post_only: Some(false),
-            position_instr: 0.0,
-            fair_value_signal_id: SignalId::from("Midpoint:fair"),
-            fair_value: 100.0,
-            fair_value_is_valid: true,
-            bbo: BboRecord {
-                best_bid_price: Some(99.0),
-                best_bid_quantity: Some(10.0),
-                best_ask_price: Some(101.0),
-                best_ask_quantity: Some(20.0),
-            },
-            top_level_signals: Vec::new(),
-        };
+        let action = submit_action();
 
         writer
             .write_record(PostTradeRecord::Action(action.clone()))
             .unwrap();
         writer
-            .write_response(&PostTradeResponseRecord::Accepted {
-                timestamp: 101,
-                prod_strategy_id: 42,
-                internal_order_id: action.internal_order_id.unwrap().to_string(),
-                venue_order_id: "venue-1".to_owned(),
-                transaction_hash: Some("0xsubmit".to_owned()),
-                bbo: Some(BboRecord {
+            .write_response(&accepted_response(
+                &action,
+                Some(BboRecord {
                     best_bid_price: Some(98.5),
                     best_bid_quantity: Some(9.0),
                     best_ask_price: Some(100.5),
                     best_ask_quantity: Some(19.0),
                 }),
-                timing: ResponseLifecycleTimestamps::default(),
-            })
+                ResponseLifecycleTimestamps::default(),
+            ))
             .unwrap();
 
         let (_actions, responses) = writer.into_strings();
@@ -1241,7 +1227,6 @@ mod tests {
     fn csv_writes_lifecycle_timestamps() {
         let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
         let action = ActionRecord {
-            timestamp: 100,
             lifecycle_timestamps: ActionLifecycleTimestamps {
                 source_event_ts: Some(1),
                 feed_receive_ts: Some(2),
@@ -1253,13 +1238,6 @@ mod tests {
                 send_done_ts: Some(8),
                 receipt_poll_start_ts: Some(9),
             },
-            strategy_id: StrategyId::from("Strategy:s"),
-            prod_strategy_id: 42,
-            actor_id: ActorId::from("Quoter:q"),
-            actor_type: "Quoter".to_owned(),
-            strategy_mode: RecordStrategyMode::Normal,
-            action_type: ActionType::Submit,
-            trigger_type: ActionTriggerType::MarketData,
             market_data_trigger: Some(std::sync::Arc::new(crate::MarketDataTrigger {
                 exchange: "BINANCE".to_owned(),
                 instrument: InstrumentId::from("BINANCE.BTCUSDTP"),
@@ -1268,27 +1246,7 @@ mod tests {
                 publisher_sequence: Some(0),
                 source_sequence: Some(u64::MAX),
             })),
-            internal_order_id: Some(InternalOrderId::from("Strategy:s|Quoter:q|buy|1")),
-            venue_order_id: None,
-            parent_internal_order_id: None,
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
-            side: Side::Buy,
-            price: Some(99.98),
-            quantity: Some(1000.0),
-            order_type: Some(OrderType::Limit),
-            time_in_force: Some(TimeInForce::Gtc),
-            post_only: Some(false),
-            position_instr: 0.0,
-            fair_value_signal_id: SignalId::from("Midpoint:fair"),
-            fair_value: 100.0,
-            fair_value_is_valid: true,
-            bbo: BboRecord {
-                best_bid_price: Some(99.0),
-                best_bid_quantity: Some(10.0),
-                best_ask_price: Some(101.0),
-                best_ask_quantity: Some(20.0),
-            },
-            top_level_signals: Vec::new(),
+            ..submit_action()
         };
         let mut json = serde_json::to_value(&action).unwrap();
         assert_eq!(json["market_data_trigger"]["publisher_sequence"], 0);
@@ -1304,26 +1262,21 @@ mod tests {
                 .market_data_trigger
                 .is_none()
         );
-        let internal_order_id = action.internal_order_id.clone().unwrap().to_string();
         writer
             .write_record(PostTradeRecord::Action(action.clone()))
             .unwrap();
         writer
-            .write_response(&PostTradeResponseRecord::Accepted {
-                timestamp: 101,
-                prod_strategy_id: 42,
-                internal_order_id,
-                venue_order_id: "venue-1".to_owned(),
-                transaction_hash: Some("0xsubmit".to_owned()),
-                bbo: None,
-                timing: ResponseLifecycleTimestamps {
+            .write_response(&accepted_response(
+                &action,
+                None,
+                ResponseLifecycleTimestamps {
                     answer_observed_ts: Some(10),
                     venue_ts: Some(11),
                     response_apply_ts: Some(12),
                     latest_market_data_source_ts_seen: Some(13),
                     latest_market_data_receive_ts_seen: Some(14),
                 },
-            })
+            ))
             .unwrap();
 
         let (actions, responses) = writer.into_strings();
