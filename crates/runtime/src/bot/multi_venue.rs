@@ -269,6 +269,17 @@ impl ExecutionVenue for MultiLiveVenue {
             .collect()
     }
 
+    fn pending_fill_instruments(&self) -> BTreeSet<InstrumentId> {
+        self.venues
+            .iter()
+            .filter_map(|venue| match &venue.slot {
+                LiveVenueSlot::Kuru2(kuru) => Some(kuru.pending_fill_instruments()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
     fn defers_action_records_until_timing(&self) -> bool {
         // `new` makes every venue agree.
         self.venues
@@ -577,6 +588,7 @@ impl LiveVenue for MultiLiveVenue {
                 immediate.push(fill.event);
             }
         }
+        runner.sync_pending_fills();
         if immediate.is_empty() {
             return Ok(Vec::new());
         }

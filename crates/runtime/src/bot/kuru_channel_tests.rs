@@ -78,6 +78,12 @@ fn two_venue_config_json() -> &'static str {
 
 #[test]
 fn kuru2_ignores_proposed_channel_fills_and_waits_for_slot_confirmer_on_default_channel() {
+    for mode in ["cancel_and_submit", "submit_then_cancel"] {
+        check_pending_passive_fill(mode);
+    }
+}
+
+fn check_pending_passive_fill(mode: &str) {
     use monte_venues::kuru::v2::{
         Kuru2Context, Kuru2Gas, Kuru2SlotConfirmer, Kuru2SlotConfirmerConfig, Kuru2SlotReader,
         slots::{MAX_SLOTS, SlotBook},
@@ -181,7 +187,7 @@ fn kuru2_ignores_proposed_channel_fills_and_waits_for_slot_confirmer_on_default_
             "prop_skew_exit": 0.0,
             "prop_maintain": 0.4,
             "post_only": true,
-            "price_change_mode": "cancel_and_submit"
+            "price_change_mode": "MODE"
           }
         ],
         "signals": [
@@ -199,7 +205,7 @@ fn kuru2_ignores_proposed_channel_fills_and_waits_for_slot_confirmer_on_default_
       }
     }
     "#;
-    let config = RuntimeConfig::from_json(config_json).unwrap();
+    let config = RuntimeConfig::from_json(&config_json.replace("MODE", mode)).unwrap();
     let engine = build_strategy_engine_starting_at(
         &config,
         &SignalRegistry::with_builtins(),
@@ -377,11 +383,51 @@ fn kuru2_ignores_proposed_channel_fills_and_waits_for_slot_confirmer_on_default_
     );
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
+    // A lower fair value would replace the buy. Once the trade arrives
+    // we must still be able to cancel, but cannot risk buying twice.
+    let reprice = |strategy: &monte_strategy::StrategyRuntime| {
+        let values = BTreeMap::from([(
+            monte_core::SignalId::from("Midpoint:fair"),
+            monte_signals::SignalSnapshot {
+                value: monte_signals::SignalValue::Number(99.5),
+                is_valid: true,
+            },
+        )]);
+        let books = BTreeMap::from([(
+            InstrumentId::from(KURU2),
+            monte_core::BookEvent::new(
+                InstrumentId::from(KURU2),
+                vec![monte_core::BookLevel::new(99., 5.)],
+                vec![monte_core::BookLevel::new(101., 5.)],
+            ),
+        )]);
+        strategy.collect_actor_intents_from_snapshots(&values, &books)
+    };
+    use monte_actors::OrderIntent;
+    let submits = |intent: &OrderIntent| {
+        matches!(
+            intent,
+            OrderIntent::SubmitLimit { .. }
+                | OrderIntent::ModifyLimit { .. }
+                | OrderIntent::SubmitIoc { .. }
+        )
+    };
+    assert!(reprice(&runtime.runner.engine.strategy).iter().any(submits));
+
     // (b) A finalized `default` channel passive fill while the order still rests
     // on chain (`chain_slots[0] == 41`) must wait for RPC slot confirmation.
     runtime
         .on_envelope(make_trade_envelope("default", now + 10), now + 10)
         .unwrap();
+    let during = reprice(&runtime.runner.engine.strategy);
+    assert!(!during.iter().any(submits), "{during:?}");
+    assert!(
+        during.iter().any(|intent| matches!(
+            intent,
+            OrderIntent::CancelOrder { internal_order_id, .. } if internal_order_id == &order_id
+        )),
+        "{during:?}"
+    );
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline && reads.load(Ordering::Relaxed) < 2 {
         std::thread::sleep(Duration::from_millis(2));
@@ -401,6 +447,8 @@ fn kuru2_ignores_proposed_channel_fills_and_waits_for_slot_confirmer_on_default_
         runtime.runner.engine.order_manager.orders()[&order_id].status,
         monte_execution::OrderStatus::Resting
     );
+
+    assert!(!reprice(&runtime.runner.engine.strategy).iter().any(submits));
 
     // (c) Once RPC clears slot 0 on chain, periodic polling alone (with no
     // re-sent trade envelope) re-requests confirmation and applies the fill.
@@ -429,6 +477,7 @@ fn kuru2_ignores_proposed_channel_fills_and_waits_for_slot_confirmer_on_default_
         runtime.runner.engine.order_manager.orders()[&order_id].status,
         monte_execution::OrderStatus::Filled
     );
+    assert!(reprice(&runtime.runner.engine.strategy).iter().any(submits));
 }
 
 #[test]

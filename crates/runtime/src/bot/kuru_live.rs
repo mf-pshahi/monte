@@ -712,6 +712,14 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
         events
     }
 
+    fn pending_fill_instruments(&self) -> BTreeSet<InstrumentId> {
+        if self.pending_confirmed_fills.is_empty() {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([self.inner.market().instrument.clone()])
+        }
+    }
+
     fn defers_action_records_until_timing(&self) -> bool {
         self.inner.defers_action_records_until_timing()
     }
@@ -1251,6 +1259,21 @@ mod tests {
             stuck_confirmer,
         )
         .with_pending_fill_timings(Duration::from_millis(10), Duration::from_millis(40));
+        // The trade can arrive before the acceptance identifies its order.
+        stuck_venue.hold_fills(
+            vec![Kuru2PassiveFill {
+                venue_order_id: VenueOrderId::from("42"),
+                timestamp: 2,
+                fill_id: "kuru2:42".into(),
+                side: monte_core::Side::Buy,
+                price: 100.,
+                quantity: 1.,
+                fee_quote: 0.,
+                transaction_hash: None,
+                left_book: true,
+            }],
+            2,
+        );
         stuck_venue
             .inner
             .client_mut()
@@ -1262,11 +1285,10 @@ mod tests {
                 transaction_hash: None,
             });
         let _ = stuck_venue.poll();
-        assert!(stuck_venue.defer_fill_until_slot_confirmed(
-            &VenueOrderId::from("42"),
-            true,
-            make_fill("buy-42"),
-        ));
+        assert_eq!(
+            stuck_venue.pending_fill_instruments(),
+            BTreeSet::from([InstrumentId::from("KURU2.TEST")])
+        );
         std::thread::sleep(Duration::from_millis(50));
         assert!(stuck_venue.poll().is_empty());
         let err = stuck_venue
