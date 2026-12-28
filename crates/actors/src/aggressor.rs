@@ -30,9 +30,17 @@ impl Actor for Aggressor {
             return Vec::new();
         };
 
-        let edges = skewed_edges(&self.params, ctx.instrument_position, ctx.global_position);
-        // Unanswered IOCs and sibling actors' open orders on this instrument can
-        // still fill, so include both in the exposure and reduce-only checks.
+        let Some(edge) = self.params.unskewed_edge_bps(ctx) else {
+            return Vec::new();
+        };
+        let edges = skewed_edges(
+            &self.params,
+            edge,
+            ctx.instrument_position,
+            ctx.global_position,
+        );
+        // Unanswered IOCs and sibling actors' open orders on this instrument
+        // can still fill, so include both in exposure and reduce-only checks.
         let buy_in_flight = ctx.in_flight_ioc.buy + ctx.other_open_quantity.buy;
         let sell_in_flight = -(ctx.in_flight_ioc.sell + ctx.other_open_quantity.sell);
         let buy_limit = fair_value * (1.0 - edges.buy_edge_bps / 10_000.0);

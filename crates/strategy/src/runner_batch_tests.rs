@@ -1,6 +1,5 @@
 use super::*;
-use crate::RuntimeBuildOptions;
-use monte_config::StrategyConfig;
+use crate::tests::runner_engine as engine;
 use monte_core::{OrderType, Side, TimeInForce};
 use monte_execution::{
     BatchSendError, CancelOrderRequest, SubmitOrderRequest, TimedActionLifecycle,
@@ -9,7 +8,6 @@ use monte_post_trade::{
     ActionType, BboRecord, DecisionContextRecord, InMemoryPostTradeSink, PostTradeRecord,
     RecordStrategyMode,
 };
-use monte_signals::SignalRegistry;
 
 #[derive(Default)]
 struct PartialVenue {
@@ -75,58 +73,6 @@ impl ExecutionVenue for PartialVenue {
                 .collect(),
         })
     }
-}
-
-/// A Quoter on `KURU1.MONUSDC` priced from `REF.MONUSDC`.
-fn engine() -> StrategyEngine {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:runner",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
-            "drawdown_reduce": 500,
-            "drawdown_shutdown": 1500,
-            "pnl_mark_resume_delay_seconds": 0
-          }
-        }
-        "#,
-    )
-    .unwrap();
-    StrategyEngine::from_config(
-        &config,
-        &RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:runner"),
-        &SignalRegistry::with_builtins(),
-    )
-    .unwrap()
 }
 
 #[path = "runner_handoff_bench.rs"]
@@ -370,6 +316,47 @@ fn a_poll_with_no_events_reads_timings_once() {
             .is_empty()
     );
     assert_eq!(runner.venue.timing_reads, 2);
+}
+
+/// A venue with funding to report.
+struct FundingVenue(Vec<FundingPayment>);
+
+impl ExecutionVenue for FundingVenue {
+    fn submit(&mut self, _: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        unreachable!()
+    }
+    fn cancel(&mut self, _: CancelOrderRequest) -> Result<(), ExecutionError> {
+        unreachable!()
+    }
+    fn poll(&mut self) -> Vec<OrderEvent> {
+        Vec::new()
+    }
+    fn poll_funding(&mut self) -> Vec<FundingPayment> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[test]
+fn venue_funding_is_counted_once_and_while_shutting_down() {
+    let payment = |quote| FundingPayment {
+        instrument: InstrumentId::from("BYBIT.BTCUSDTP"),
+        quote,
+        timestamp: 1,
+    };
+    let paid_and_received = vec![payment(-0.5), payment(0.25)];
+    let mut runner = StrategyRunner::new(
+        engine(),
+        FundingVenue(paid_and_received.clone()),
+        InMemoryPostTradeSink::new(),
+    );
+
+    assert_eq!(runner.poll_venue_all().funding, paid_and_received);
+    assert!(runner.poll_venue_all().funding.is_empty());
+    assert_eq!(runner.engine.strategy.state.funding_quote, -0.25);
+
+    runner.venue.0.push(payment(-1.0));
+    runner.drain_for_shutdown().unwrap();
+    assert_eq!(runner.engine.strategy.state.funding_quote, -1.25);
 }
 
 /// A venue that reports accepts' venue times after the accepts.
@@ -1071,7 +1058,7 @@ fn poll_returns_valid_cycles_and_errors_within_and_across_groups() {
                 transaction_hash: None,
             }));
         let mut runner = StrategyRunner::new(engine, venue, InMemoryPostTradeSink::new());
-        let VenuePoll { cycles, errors } = runner.poll_venue_all();
+        let VenuePoll { cycles, errors, .. } = runner.poll_venue_all();
         assert_eq!(cycles.len(), 3);
         assert!(matches!(
             cycles[0].applied_order_event,

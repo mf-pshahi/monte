@@ -21,15 +21,35 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   not establish current behavior, add and commit the missing coverage first.
   Include pre-upgrade fixtures and exercise both versions and the transition
   when available.
+- Prefer to preserve the meaning of what the exchange sent in both the
+  archive and the live stream. Keep event order, IDs, timestamps and flags
+  that a parser needs to interpret the data. For example, record a newest-first
+  trade array as received and apply the same chronological ordering in the
+  live and replay parsers. Test the recorded order and the resulting market
+  state separately.
+- When feeds overlap, archive each feed independently and publish each one
+  on the live stream. Preserve each message's source channel and any sequence
+  numbers the exchange supplies, even when another feed already reported the
+  same change. Use the same parser logic in live trading and replay to
+  arbitrate between feeds. Test that both messages survive capture and that
+  live and replay produce the same book.
+- Packet boundaries follow Monte's receive clock. Group the frames of one
+  socket read into one packet per market. If interpretation depends on which
+  events came from the same message, retain that information inside the
+  packet. Test two messages in one read.
 - Identify instruments and native IDs, units, precision, timestamps and
   ordering rules. Distinguish absolute quantities from deltas. Normalize
   trades to aggressor side. On the visible book, buys consume asks
   and sells consume bids.
-- Identify prints that bypass displayed liquidity. Preserve their flags
-  through recording and replay and classify them in
-  `PublicTradeUpdate::is_book_trade`. Test an off-book print large enough
-  to sweep the best level at its price. Trade Signals should see it, while
-  visible depth, simulated queue position and fills stay unchanged.
+- Identify off-book trades: prints that bypass displayed liquidity, such as
+  block trades. Preserve their flags through recording and replay and classify
+  them in `PublicTradeUpdate::is_book_trade`. Test an off-book print large
+  enough to sweep the best level at its price. Trade Signals should see it,
+  while visible depth stays unchanged. See
+  [Off-book trades](../concepts/simulator-fill-model/level-venues.md#off-book-trades)
+  for what each kind does to simulated orders.
+- Check every venue for Retail Price Improvement (RPI) trades and follow
+  [RPI trades](#rpi-trades), even if you expect none.
 - If subscribing returns recent trades, test adding a market after the
   recorder starts. Include a print between recorder startup and the new
   market's recording start. Exclude it from both archive and live output.
@@ -44,7 +64,7 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   per-fill trades, then aggregate level deltas, then periodic snapshots.
   Preserve full depth and precision when available, including when that
   requires decoding on-chain logs. Snapshots lose intervening changes.
-- Preserve source event boundaries and ordering in `MarketDataPacket`.
+- Keep each atomic source event together in `MarketDataPacket`.
   For order-by-order books, emit `Order` changes with order ID and remaining
   quantity. Use `TradeOrder` when one event both prints a trade and changes
   the order. See [Market Update Types](../architecture/market-update-types.md)
@@ -60,11 +80,28 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   applied update for that market.
   Verify that neither a subscription acknowledgement nor a delta can
   reseed the book while waiting for a required venue snapshot.
-- For a truncated snapshot, track the range known to be complete on each
-  side. An isolated update beyond that range leaves intervening levels
-  unknown. Exclude sparse tails from published depth, including buffered
-  updates and periodic images. Test a depth walk past the boundary and
-  invalidate the book if a side runs out of known levels.
+- Venues often cap a snapshot at the best few hundred or thousand levels per
+  side. **It is fine to seed from one capped snapshot per connection** and let
+  updates fill in the rest, however far the price then moves. Orders are usually
+  added, canceled, or resized as the price gets close to them, so most missing
+  levels near the best bid and ask appear by themselves. The Binance and Based
+  recorders work this way.
+  - Example: a snapshot reaches down to 95 and the price falls from 100 to 94. A
+    bid placed at 93 before the snapshot stays missing until its size changes.
+    Accept that: do not clear the book or request a new snapshot only because
+    the price left the snapshot's range.
+  - Apply updates at every price, including beyond the snapshot. Dropping them
+    removes the levels this approach relies on.
+  - Still clear the book on the standard conditions.
+  - State the snapshot's depth on the venue page, and that levels far from the
+    price can be missing. This matters most to Signals that add up size over
+    many levels.
+  - Where independent snapshots exist, compare total size near the price as well
+    as the number of levels. Many missing levels can hold little size.
+  - The Aster recorder is stricter: it ignores updates outside the snapshot's
+    range, then clears the book and requests a new snapshot if a side runs out.
+    That is optional, and only suits a source that can send a new snapshot at
+    once. In a backfill it would discard mostly good data.
 - When trades have an independent sequence, keep archiving and publishing
   valid prints during startup and book recovery. Preserve deduplication
   across book resets and verify a trade cannot seed an invalid book.
@@ -89,6 +126,31 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   with
   [feed cleanup](../architecture/market-update-types.md#removal-of-stale-orders-and-levels).
 
+### RPI trades
+
+A Retail Price Improvement (RPI) order is a market maker's quote that mainly
+retail traders can take. Venues often leave these orders out of the public book
+but still report their trades, so an RPI trade must not change the visible book.
+
+1. **Look for them** in the venue's API docs and raw trades, for spot and
+   futures separately. Record the book without RPI orders if there is a choice.
+   If the only book includes them, agree on the handling first.
+2. **Archive the venue's flag**, and don't let a trade-type filter drop these
+   trades.
+3. **Deliver them as `PublicTradeUpdate::Rpi`** live and in replay, not as a new
+   variant.
+4. **Keep each live trade's own venue time.** If you override
+   `TradeExtra::live_public_trade`, return an update for every trade, not only
+   RPI ones. Otherwise one order with both kinds of fill is split live but not
+   in replay.
+5. **Test such a mixed order** through live and replay. Updates and venue times
+   should match, and `AggressorTradeImpulse` should see one order.
+6. **On an existing venue**, deploy live stream readers, including LiveViewer,
+   before the recorder if they predate `PublicTradeUpdate::Rpi`: they lose any
+   message containing it.
+7. **State the answer on the venue page**, even if it is "none" or "unknown",
+   and when the recorded flag starts.
+
 ## Recording and integration
 
 - Follow [recorder setup](../operations/recorder-setup/README.md). Write
@@ -108,7 +170,11 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   earlier segment where that run stopped and starts a new one where the restart
   began, so the gap shows in the names. Recorders finalize their open segments on SIGINT and
   SIGTERM, and on start finalize any segment a crashed run left open.
-- A live-only recorder must exit with an error when any required connection
+- For a live-only recorder using the shared [in-process reconnect policy](../operations/recorder-setup/README.md#reconnects),
+  test that each loss invalidates every affected book in the archive and live
+  stream, a new image seeds it again, and exhausting the retry limit stops
+  the recorder. Document how to identify gaps within a segment.
+- Other live-only recorders must exit with an error when any required connection
   closes (including a WebSocket Close frame), fails or times out. Multiple
   sockets may share a process if each has independent liveness checks and any
   failure stops the whole recorder. Test that closing one socket while another
@@ -448,7 +514,7 @@ capability is absent or unknown.
 | --- | --- |
 | **Products & IDs** | Supported products and an instrument ID example for each. |
 | **Book** | Book model, streams, cadence, snapshot source, depth limits and overlays. |
-| **Trades vs. book** | Which stream leads, how the Engine applies trades to the book and which prints bypass visible depth. |
+| **Trades vs. book** | Which stream leads, how the Engine applies trades to the book and which prints bypass visible depth. State whether the venue has [RPI trades](#rpi-trades), how they are flagged and whether the recorded book shows RPI orders. |
 | **Per-event updates** | Separately for book and trades, whether updates represent individual events, batches or sampled state. |
 | **Same-event correlation** | Which IDs or sequence ranges link rows within or across streams, and where matching is ambiguous. |
 | **Venue time ⇒ distinct event** | Whether a venue timestamp identifies a single event and where batching, precision or fallback clocks break that assumption. |

@@ -1,4 +1,7 @@
 use super::*;
+#[path = "hold_tests.rs"]
+mod hold_tests;
+use crate::pnl_mark::DefaultPnlMarkError;
 use crate::feed_indices::FeedIndices;
 use monte_actors::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, ActorParams,
@@ -9,8 +12,9 @@ use monte_core::{
     ActorId, BookEvent, BookLevel, InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId,
 };
 use monte_execution::{
-    CancelOrderIdentifier, FillLiquidity, OrderEvent, OrderManager, OrderRequest,
-    RecordingExecutionVenue, RejectReason,
+    BatchSendError, CancelOrderIdentifier, CancelOrderRequest, ExecutionError, ExecutionVenue,
+    FillLiquidity, OrderEvent, OrderManager, OrderRequest, RecordingExecutionVenue, RejectReason,
+    ReplaceOrderRequest, SubmitOrderRequest,
 };
 use monte_feed::{BookOrder, BookUpdate, FeedBookLevel, TradeUpdate};
 use monte_post_trade::{ActionTriggerType, ActionType, InMemoryPostTradeSink, PostTradeRecord};
@@ -301,7 +305,7 @@ fn runtime_global_gating_blocks_risk_increasing_intents_in_reduce_only() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
     state.mode = StrategyMode::ReducePosition;
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument("KURU1.MONUSDC", 500.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 500.0);
 
     assert_eq!(runtime.gate_intent(submit_ioc(Side::Buy), None), None);
     assert_eq!(
@@ -462,7 +466,7 @@ fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
     reduce_state.mode = StrategyMode::ReducePosition;
     let mut reduce_runtime = StrategyRuntime::new(reduce_state)
         .with_max_order_price_deviation_bps(instrument.clone(), 500.0);
-    reduce_runtime.set_position_for_instrument(instrument.clone(), 100.0);
+    reduce_runtime.set_position_for_instrument(&instrument, 100.0);
     assert_eq!(
         reduce_runtime.gate_intent(submit_limit(Side::Sell, 96.0), Some(&book)),
         Some(submit_limit(Side::Sell, 96.0))
@@ -635,6 +639,659 @@ fn runtime_price_collar_excludes_own_resting_orders_from_book_reference() {
             .unwrap(),
         99.0,
     );
+}
+
+#[test]
+fn configured_reference_is_required_even_without_a_collar() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    let mut slot = ActorSlot::new(
+        Box::new(sample_quoter()),
+        "Midpoint:fair",
+        "KURU1.MONUSDC",
+        0.01,
+    );
+    let id = SignalId::from("Midpoint:risk");
+    slot.order_reference_price = Some(id.clone());
+    runtime.add_actor(slot);
+    let mut values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
+    let orders =
+        |values: &BTreeMap<_, _>| runtime.collect_actor_intents_from_snapshots(values, &books());
+    assert!(
+        runtime
+            .gate_intent(quoter_submit(Side::Buy, 99.0), None)
+            .is_none()
+    );
+    assert!(orders(&values).is_empty());
+    for invalid in [
+        fair_value(100.0, false),
+        fair_value(0.0, true),
+        fair_value(-1.0, true),
+        fair_value(f64::INFINITY, true),
+        fair_value(f64::NAN, true),
+    ] {
+        values.insert(id.clone(), invalid);
+        assert!(orders(&values).is_empty());
+    }
+    values.insert(id, fair_value(100.0, true));
+    assert_eq!(orders(&values).len(), 2);
+}
+
+fn order_reference_engine(reference: Option<Value>) -> StrategyEngine {
+    order_reference_engine_with_mode(reference, "modify")
+}
+
+fn order_reference_engine_with_mode(reference: Option<Value>, mode: &str) -> StrategyEngine {
+    let mut config = StrategyConfig::from_json(&r#"{
+        "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
+            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":100,
+            "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
+            "iterations_max":2,"prop_maintain":0.5,"post_only":true,"price_change_mode":"MODE"}],
+        "signals": [
+            {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
+            {"type":"Midpoint","id":"Midpoint:risk","instrument":"OKX.MONUSDT"}
+        ],
+        "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},{"instrument":"OKX.MONUSDT"}],
+        "order_reference_price":{"KURU2.MONUSDC":"Midpoint:risk"},
+        "max_order_price_deviation_bps":{"KURU2.MONUSDC":500},
+        "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,"pnl_mark_resume_delay_seconds":0}
+    }"#.replace("MODE", mode)).unwrap();
+    if let Some(reference) = reference {
+        config.order_reference_price = Some(monte_config::PriceSignalConfig::single(
+            reference["id"].as_str().unwrap(),
+        ));
+        config
+            .signals
+            .push(serde_json::from_value(reference).unwrap());
+    }
+    let mut engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let packet = |ts, instrument: &str, bid, ask: Option<f64>| {
+        MarketDataPacket::book_snapshot(BookSnapshot::new(
+            ts,
+            instrument,
+            vec![FeedBookLevel::aggregate(bid, 10.0)],
+            ask.into_iter().map(|p| FeedBookLevel::aggregate(p, 10.0)),
+        ))
+    };
+    // The traded book would put both quotes far outside the collar.
+    engine
+        .on_market_data_packet(packet(1, "KURU2.MONUSDC", 98., Some(900.)))
+        .unwrap();
+    engine
+        .on_market_data_packet(packet(2, "COINBASE.MONUSD", 99., Some(101.)))
+        .unwrap();
+    engine
+}
+
+fn reference_packet(ts: u64, ask: Option<f64>) -> MarketDataPacket {
+    MarketDataPacket::book_snapshot(BookSnapshot::new(
+        ts,
+        "OKX.MONUSDT",
+        [FeedBookLevel::aggregate(100.0, 10.0)],
+        ask.into_iter().map(|p| FeedBookLevel::aggregate(p, 10.0)),
+    ))
+}
+
+#[test]
+fn added_actors_inherit_the_configured_order_reference() {
+    for reference in [
+        None,
+        Some(serde_json::json!({
+            "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+        })),
+    ] {
+        let mut engine = order_reference_engine(reference);
+        let runtime = &mut engine.strategy;
+        let instrument = "KURU2.MONUSDC";
+        let quoter = Quoter::new(
+            ActorParams::new(
+                "Quoter:added",
+                instrument,
+                10.0,
+                monte_actors::IterationLimits::quoter(1.0, 2.0, 0.0),
+                100.0,
+                0.0,
+                0.0,
+            ),
+            0.5,
+        );
+        runtime.add_actor(ActorSlot::new(
+            Box::new(quoter),
+            "Midpoint:fair",
+            instrument,
+            0.01,
+        ));
+        let id = runtime.actors()[0].order_reference_price.clone().unwrap();
+        assert_eq!(
+            runtime.actors()[1].order_reference_price.as_ref(),
+            Some(&id)
+        );
+        let mut values =
+            BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
+        let books = BTreeMap::from([(
+            InstrumentId::from(instrument),
+            BookEvent::new(
+                instrument,
+                vec![BookLevel::new(98.0, 10.0)],
+                vec![BookLevel::new(102.0, 10.0)],
+            ),
+        )]);
+        assert!(
+            runtime
+                .collect_actor_intents_from_snapshots(&values, &books)
+                .is_empty()
+        );
+        values.insert(id, fair_value(100.0, true));
+        assert_eq!(
+            runtime
+                .collect_actor_intents_from_snapshots(&values, &books)
+                .len(),
+            4
+        );
+    }
+}
+
+fn resting_reference_engine(mode: &str) -> StrategyEngine {
+    let mut engine = order_reference_engine_with_mode(None, mode);
+    let quotes = engine
+        .on_market_data_packet(reference_packet(3, Some(102.)))
+        .unwrap();
+    assert_eq!(quotes.order_requests.len(), 2);
+    engine
+        .on_order_events(
+            quotes
+                .order_requests
+                .iter()
+                .enumerate()
+                .map(|(i, request)| OrderEvent::Accepted {
+                    timestamp: 4,
+                    internal_order_id: request.internal_order_id().clone(),
+                    venue_order_id: VenueOrderId::from(format!("v{i}")),
+                    transaction_hash: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+    engine
+}
+
+fn move_reference_engine_fair(
+    engine: &mut StrategyEngine,
+    ts: u64,
+    fair: f64,
+) -> StrategyEngineCycle {
+    engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            ts,
+            "COINBASE.MONUSD",
+            [FeedBookLevel::aggregate(fair - 1., 10.)],
+            [FeedBookLevel::aggregate(fair + 1., 10.)],
+        )))
+        .unwrap()
+}
+
+fn assert_reference_requotes(engine: &mut StrategyEngine, cancels: &[OrderRequest]) {
+    assert_eq!(cancels.len(), 2);
+    for (i, request) in cancels.iter().enumerate() {
+        let OrderRequest::Cancel(cancel) = request else {
+            panic!("{request:?}")
+        };
+        let cycle = engine
+            .on_order_event(OrderEvent::CancelAccepted {
+                timestamp: 10 + i as u64,
+                internal_order_id: cancel.internal_order_id.clone(),
+                transaction_hash: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(cycle.order_requests.as_slice(),
+            [OrderRequest::Submit(submit)] if submit.side == cancel.side && submit.reference_price == Some(101.0)),
+            "{:?}",
+            cycle.order_requests
+        );
+    }
+}
+
+#[test]
+fn empty_reference_book_cancels_and_holds_until_reseeded() {
+    let mut engine = resting_reference_engine("modify");
+    let lost = engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            5,
+            "OKX.MONUSDT",
+            Vec::<FeedBookLevel>::new(),
+            Vec::<FeedBookLevel>::new(),
+        )))
+        .unwrap();
+    assert!(!engine.feeds_valid());
+    assert_eq!(engine.strategy.state.mode, StrategyMode::Normal);
+    assert!(
+        move_reference_engine_fair(&mut engine, 6, 102.)
+            .order_requests
+            .is_empty()
+    );
+    assert!(
+        engine
+            .on_market_data_packet(reference_packet(7, Some(102.)))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    assert_reference_requotes(&mut engine, &lost.order_requests);
+}
+
+#[test]
+fn unusable_reference_delivers_order_events_without_trading() {
+    let mut engine = resting_reference_engine("modify");
+    let slot = &mut engine.strategy.actors_mut()[0];
+    let probe = OrderEventProbeActor::new(slot.actor.id().clone());
+    let events = probe.events.clone();
+    slot.actor = Box::new(probe);
+
+    // A one-sided reference still has a seeded feed, so no global hold applies.
+    let lost = engine
+        .on_market_data_packet(reference_packet(5, None))
+        .unwrap();
+    assert!(engine.feeds_valid());
+    assert_eq!(lost.order_requests.len(), 2);
+    let OrderRequest::Cancel(cancel) = &lost.order_requests[0] else {
+        panic!("expected a cancel")
+    };
+    let id = cancel.internal_order_id.clone();
+    let fill = OrderEvent::Filled {
+        timestamp: 6,
+        internal_order_id: id.clone(),
+        fill_id: "partial".into(),
+        liquidity: FillLiquidity::Passive,
+        side: cancel.side,
+        price: if cancel.side == Side::Buy { 99. } else { 101. },
+        quantity: 1.,
+        fee_quote: 0.,
+        transaction_hash: None,
+        left_book: false,
+    };
+    let ack = OrderEvent::CancelAccepted {
+        timestamp: 7,
+        internal_order_id: id,
+        transaction_hash: None,
+    };
+    // The probe tries to submit an IOC from every callback.
+    for event in [fill, ack] {
+        assert!(
+            engine
+                .on_order_event(event)
+                .unwrap()
+                .order_requests
+                .is_empty()
+        );
+    }
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [
+            ActorOrderEventKind::Filled { quantity: 1.0, .. },
+            ActorOrderEventKind::CancelAccepted,
+        ]
+    ));
+}
+
+#[test]
+fn rejected_reference_cancel_reprices_surviving_bid() {
+    let mut engine = resting_reference_engine("modify");
+    let lost = engine
+        .on_market_data_packet(reference_packet(5, None))
+        .unwrap();
+    let bid = lost
+        .order_requests
+        .iter()
+        .find(|r| matches!(r,OrderRequest::Cancel(c) if c.side==Side::Buy))
+        .unwrap();
+    assert!(
+        move_reference_engine_fair(&mut engine, 6, 98.)
+            .order_requests
+            .is_empty()
+    );
+    assert!(
+        engine
+            .on_market_data_packet(reference_packet(7, Some(102.)))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    let cycle = engine
+        .on_order_event(OrderEvent::CancelRejected {
+            timestamp: 8,
+            internal_order_id: bid.internal_order_id().clone(),
+            reason: RejectReason::VenueError("refused".into()),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert!(
+        matches!(cycle.order_requests.as_slice(),[OrderRequest::Replace(r)] if r.submit.side==Side::Buy && r.submit.price<98.),
+        "{:?}",
+        cycle.order_requests
+    );
+}
+
+#[test]
+fn blocked_modifies_requote_after_reference_recovers() {
+    let mut engine = resting_reference_engine("modify");
+    engine
+        .on_market_data_packet(reference_packet(5, Some(300.)))
+        .unwrap();
+    let blocked = move_reference_engine_fair(&mut engine, 6, 102.);
+    assert!(
+        engine
+            .on_market_data_packet(reference_packet(7, Some(102.)))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    assert_reference_requotes(&mut engine, &blocked.order_requests);
+}
+
+#[test]
+fn a_modify_refused_as_not_live_waits_for_the_next_input() {
+    // The answers for a modify's two orders can arrive in separate polls.
+    for poll_size in [1, 2] {
+        let mut engine = resting_reference_engine("modify");
+        let modifies = move_reference_engine_fair(&mut engine, 5, 102.).order_requests;
+        assert_eq!(modifies.len(), 2);
+        for request in &modifies {
+            let OrderRequest::Replace(replace) = request else {
+                panic!("{request:?}")
+            };
+            let reason = RejectReason::OrderNotLive("not sent yet".into());
+            let events = replace.replacement().rejected(6, reason, None);
+            for poll in events.chunks(poll_size) {
+                for cycle in engine.on_order_events(poll.to_vec()).unwrap() {
+                    assert!(
+                        cycle.order_requests.is_empty(),
+                        "poll size {poll_size}: {:?}",
+                        cycle.order_requests
+                    );
+                }
+            }
+        }
+        let next = move_reference_engine_fair(&mut engine, 7, 102.).order_requests;
+        assert!(next.is_empty(), "nothing changed: {next:?}");
+        let next = move_reference_engine_fair(&mut engine, 8, 102.5).order_requests;
+        assert!(
+            next.len() == 2 && next.iter().all(|r| matches!(r, OrderRequest::Replace(_))),
+            "{next:?}"
+        );
+    }
+}
+
+#[test]
+fn recovered_reference_requotes_each_side_after_its_cancel_ack() {
+    for mode in ["modify", "cancel_and_submit"] {
+        for rollback in [false, true] {
+            let mut engine = resting_reference_engine(mode);
+            let lost = engine
+                .on_market_data_packet(reference_packet(5, None))
+                .unwrap();
+            assert!(
+                engine
+                    .on_market_data_packet(reference_packet(6, Some(102.)))
+                    .unwrap()
+                    .order_requests
+                    .is_empty()
+            );
+            if rollback {
+                let rejected = lost
+                    .order_requests
+                    .iter()
+                    .map(|request| OrderEvent::CancelRejected {
+                        timestamp: 7,
+                        internal_order_id: request.internal_order_id().clone(),
+                        reason: RejectReason::BatchRolledBack,
+                        transaction_hash: None,
+                    })
+                    .collect();
+                let retries: Vec<_> = engine
+                    .on_order_events(rejected)
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|cycle| cycle.order_requests)
+                    .collect();
+                assert_reference_requotes(&mut engine, &retries);
+            } else {
+                assert_reference_requotes(&mut engine, &lost.order_requests);
+            }
+        }
+    }
+}
+
+#[test]
+fn previous_packet_reference_back_inside_collar_retries_blocked_quotes() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+    })));
+    for (ts, ask) in [(3, 140.), (4, 102.)] {
+        assert!(
+            engine
+                .on_market_data_packet(reference_packet(ts, Some(ask)))
+                .unwrap()
+                .order_requests
+                .is_empty()
+        );
+    }
+    let cycle = engine
+        .on_market_data_packet(reference_packet(5, Some(102.)))
+        .unwrap();
+    assert_eq!(cycle.order_requests.len(), 2);
+    assert!(
+        cycle
+            .order_requests
+            .iter()
+            .all(|r| matches!(r,OrderRequest::Submit(s) if s.reference_price==Some(101.)))
+    );
+}
+
+#[test]
+fn previous_packet_reference_cancels_and_recovers_on_quiet_decisions() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+    })));
+    let valid = |ts| reference_packet(ts, Some(102.0));
+    // PreviousPacket first exposes its price during cleanup.
+    assert!(
+        engine
+            .on_market_data_packet(valid(3))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    let submitted = engine.on_market_data_packet(valid(4)).unwrap();
+    assert_eq!(submitted.order_requests.len(), 2);
+    engine
+        .on_order_events(
+            submitted
+                .order_requests
+                .iter()
+                .enumerate()
+                .map(|(i, request)| OrderEvent::Accepted {
+                    timestamp: 5,
+                    internal_order_id: request.internal_order_id().clone(),
+                    venue_order_id: VenueOrderId::from(format!("v{i}")),
+                    transaction_hash: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+
+    // Without a collar only changes in usability require a wakeup.
+    engine.strategy.max_order_price_deviation_bps.clear();
+    engine
+        .on_market_data_packet(reference_packet(6, Some(103.0)))
+        .unwrap();
+    assert!(engine.strategy.reference_wakeups.is_empty());
+    let lost = engine
+        .on_market_data_packet(reference_packet(7, None))
+        .unwrap();
+    assert!(lost.order_requests.is_empty());
+    let quiet = engine
+        .on_market_data_packet(reference_packet(8, None))
+        .unwrap();
+    assert_eq!(quiet.order_requests.len(), 2);
+    engine
+        .on_order_events(
+            quiet
+                .order_requests
+                .iter()
+                .map(|request| {
+                    let OrderRequest::Cancel(cancel) = request else {
+                        panic!("{request:?}")
+                    };
+                    OrderEvent::CancelAccepted {
+                        timestamp: 9,
+                        internal_order_id: cancel.internal_order_id.clone(),
+                        transaction_hash: None,
+                    }
+                })
+                .collect(),
+        )
+        .unwrap();
+    assert!(
+        engine
+            .on_market_data_packet(valid(10))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    let resumed = engine.on_time_clock(11, &[]).unwrap();
+    assert_eq!(resumed.order_requests.len(), 2);
+    assert!(resumed.order_requests.iter().all(|request|
+        matches!(request, OrderRequest::Submit(submit) if submit.reference_price == Some(101.0))));
+}
+
+#[test]
+fn shared_cleanup_checks_each_reference_once_and_only_wakes_its_users() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+    })));
+    let mut other = order_reference_engine(None);
+    other.strategy.actors_mut()[0].order_reference_price = None;
+    let data = &mut engine.market_data;
+    let actors = engine.strategy.actors();
+    let mut batch = ValuationBatch::for_actors(
+        data,
+        actors.iter().chain(actors).chain(other.strategy.actors()),
+    );
+    data.on_packet_signal_notifications(reference_packet(3, Some(102.0)));
+    batch.capture(data);
+    data.on_before_end_of_packet();
+    data.on_after_packet();
+    let changes: Vec<_> = batch.changed_order_references(data).collect();
+    assert_eq!(
+        changes,
+        vec![(&SignalId::from("PreviousPacket:risk"), true)]
+    );
+    for (id, usability_changed) in changes {
+        engine.strategy.wake_order_reference(id, usability_changed);
+        other.strategy.wake_order_reference(id, usability_changed);
+    }
+    assert_eq!(
+        engine.strategy.reference_wakeups,
+        vec![InstrumentId::from("KURU2.MONUSDC")]
+    );
+    assert!(other.strategy.reference_wakeups.is_empty());
+}
+
+#[test]
+fn end_of_packet_reference_becoming_usable_wakes_the_next_decision() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"Aggregate", "id":"Aggregate:risk", "input_signal":"Midpoint:risk", "mode":"last"
+    })));
+    let first = engine
+        .on_market_data_packet(reference_packet(3, Some(102.0)))
+        .unwrap();
+    assert!(first.order_requests.is_empty());
+    let quiet = engine
+        .on_market_data_packet(reference_packet(4, Some(102.0)))
+        .unwrap();
+    assert_eq!(quiet.order_requests.len(), 2);
+}
+
+#[test]
+fn order_reference_controls_collar_and_notional_independently_of_valuation() {
+    let mut engine = order_reference_engine(None);
+    let risk = reference_packet;
+    let blocked = engine.on_market_data_packet(risk(3, Some(300.))).unwrap();
+    assert!(blocked.order_requests.is_empty());
+    // A change to the reference alone wakes the Quoter.
+    let cycle = engine.on_market_data_packet(risk(4, Some(102.))).unwrap();
+    assert_eq!(cycle.order_requests.len(), 2);
+    let mut acks = vec![];
+    for (idx, request) in cycle.order_requests.iter().enumerate() {
+        let OrderRequest::Submit(submit) = request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(submit.reference_price, Some(101.));
+        assert_eq!(
+            submit.price,
+            if submit.side == Side::Buy { 99. } else { 101. }
+        );
+        acks.push(OrderEvent::Accepted {
+            timestamp: 5,
+            internal_order_id: submit.internal_order_id.clone(),
+            venue_order_id: VenueOrderId::from(format!("v{idx}")),
+            transaction_hash: None,
+        });
+    }
+    engine.on_order_events(acks).unwrap();
+    let invalid = engine.on_market_data_packet(risk(6, None)).unwrap();
+    assert_eq!(invalid.order_requests.len(), 2);
+    let cancels = invalid
+        .order_requests
+        .iter()
+        .map(|request| {
+            let OrderRequest::Cancel(cancel) = request else {
+                panic!("{request:?}")
+            };
+            OrderEvent::CancelAccepted {
+                timestamp: 7,
+                internal_order_id: cancel.internal_order_id.clone(),
+                transaction_hash: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    for cycle in engine.on_order_events(cancels).unwrap() {
+        assert!(cycle.order_requests.is_empty());
+    }
+    let resumed = engine.on_market_data_packet(risk(8, Some(102.))).unwrap();
+    assert_eq!(resumed.order_requests.len(), 2);
+    let accepted = resumed
+        .order_requests
+        .iter()
+        .enumerate()
+        .map(|(i, request)| OrderEvent::Accepted {
+            timestamp: 9,
+            internal_order_id: request.internal_order_id().clone(),
+            venue_order_id: VenueOrderId::from(format!("resumed{i}")),
+            transaction_hash: None,
+        })
+        .collect();
+    engine.on_order_events(accepted).unwrap();
+    let moved = engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            10,
+            "COINBASE.MONUSD",
+            [FeedBookLevel::aggregate(101.0, 10.0)],
+            [FeedBookLevel::aggregate(103.0, 10.0)],
+        )))
+        .unwrap();
+    assert!(!moved.order_requests.is_empty());
+    for request in &moved.order_requests {
+        let OrderRequest::Replace(replace) = request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(replace.submit.reference_price, Some(101.));
+    }
 }
 
 #[test]
@@ -863,7 +1520,7 @@ fn runtime_skips_actors_in_trading_modes_when_book_or_valuation_missing() {
         let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
         state.mode = mode;
         let mut runtime = StrategyRuntime::new(state);
-        runtime.set_position_for_instrument("KURU1.MONUSDC", 10.0);
+        runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 10.0);
         runtime.add_actor(ActorSlot::new(
             Box::new(sample_quoter()),
             "Midpoint:fair",
@@ -918,7 +1575,7 @@ fn marks_at(price: f64) -> BTreeMap<InstrumentId, f64> {
 #[test]
 fn reduce_position_stops_once_flat() {
     let mut runtime = reduce_position_runtime();
-    runtime.set_position_for_instrument("KURU1.MONUSDC", 0.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 0.0);
 
     runtime.stop_reduce_position_when_flat(false, Some(&marks_at(5.0)));
 
@@ -940,7 +1597,7 @@ fn reduce_position_stops_once_flat() {
 fn reduce_position_counts_an_untradable_leftover_as_flat() {
     for (position, mark) in [(0.0004, 5.0), (-0.0004, 5.0), (1.999, 5.0), (-1.999, 5.0)] {
         let mut runtime = reduce_position_runtime();
-        runtime.set_position_for_instrument("KURU1.MONUSDC", position);
+        runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), position);
 
         runtime.stop_reduce_position_when_flat(false, Some(&marks_at(mark)));
 
@@ -958,7 +1615,7 @@ fn reduce_position_counts_an_untradable_leftover_as_flat() {
 fn reduce_position_names_the_leftover_it_counts_as_flat() {
     let reason = |position: f64| {
         let mut runtime = reduce_position_runtime();
-        runtime.set_position_for_instrument("KURU1.MONUSDC", position);
+        runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), position);
         runtime.stop_reduce_position_when_flat(false, Some(&marks_at(5.0)));
         runtime
             .state
@@ -987,7 +1644,7 @@ fn reduce_position_names_the_leftover_it_counts_as_flat() {
 fn reduce_position_keeps_reducing_a_tradable_position() {
     for position in [2.0, -2.0, 1_000.0] {
         let mut runtime = reduce_position_runtime();
-        runtime.set_position_for_instrument("KURU1.MONUSDC", position);
+        runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), position);
 
         runtime.stop_reduce_position_when_flat(false, Some(&marks_at(5.0)));
 
@@ -1004,8 +1661,8 @@ fn reduce_position_keeps_reducing_a_tradable_position() {
 #[test]
 fn reduce_position_waits_for_every_instrument_to_be_flat() {
     let mut runtime = reduce_position_runtime();
-    runtime.set_position_for_instrument("KURU1.MONUSDC", 0.0);
-    runtime.set_position_for_instrument("REF.MONUSDC", 1e-9);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 0.0);
+    runtime.set_position_for_instrument(&"REF.MONUSDC".into(), 1e-9);
 
     runtime.stop_reduce_position_when_flat(false, Some(&marks_at(5.0)));
 
@@ -1178,7 +1835,7 @@ fn runtime_collects_reduce_only_aggressor_sell_after_drawdown() {
     state.mode = StrategyMode::ReducePosition;
 
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument("KURU1.MONUSDC", 500.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 500.0);
     runtime.add_actor(ActorSlot::new(
         Box::new(sample_aggressor()),
         "Midpoint:fair",
@@ -1213,7 +1870,7 @@ fn runtime_blocks_sell_intents_that_would_exceed_max_short_position() {
     let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);
 
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -600.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -600.0);
     runtime.add_actor(ActorSlot::new(
         Box::new(sample_aggressor()),
         "Midpoint:fair",
@@ -1249,7 +1906,7 @@ fn blocked_submit_then_cancel_reprice_cancels_all_stale_sells() {
         if collar {
             runtime = runtime.with_max_order_price_deviation_bps(instrument.clone(), 100.0);
         }
-        runtime.set_position_for_instrument(instrument.clone(), 1000.0);
+        runtime.set_position_for_instrument(&instrument, 1000.0);
         let quoter = Quoter::with_price_change_mode(
             ActorParams::new(
                 "Quoter:q1",
@@ -1359,7 +2016,7 @@ fn runtime_short_limit_counts_a_sell_until_its_cancel_is_confirmed() {
     let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);
 
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -900.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -900.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(StaticIntentActor::new(
@@ -1422,7 +2079,7 @@ fn runtime_short_limit_counts_unanswered_ioc_sells() {
     };
 
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -600.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -600.0);
     runtime.add_actor(ActorSlot::new(
         Box::new(StaticIntentActor::new(
             "Actor:test",
@@ -1470,7 +2127,7 @@ fn runtime_short_limit_counts_both_legs_of_a_modify_in_flight() {
     };
 
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -700.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -700.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(StaticIntentActor::new("Actor:test", vec![submit.clone()])),
@@ -1511,7 +2168,7 @@ fn runtime_short_limit_counts_both_legs_of_a_modify_in_flight() {
     );
 
     // At -780 short, 780 + 220 == 1000 so the extra 80 submit is blocked.
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -780.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -780.0);
     assert!(
         runtime
             .collect_actor_intents(fair_value(100.0, true), &books())
@@ -1520,7 +2177,7 @@ fn runtime_short_limit_counts_both_legs_of_a_modify_in_flight() {
 
     // At -800 short, the 100 PendingCancel parent already covers the 20 excess,
     // so the cancelable child sell stays live unless position worsens further.
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -800.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -800.0);
     assert!(
         runtime
             .collect_actor_intents(fair_value(100.0, true), &books())
@@ -1529,7 +2186,7 @@ fn runtime_short_limit_counts_both_legs_of_a_modify_in_flight() {
 
     // At -900 short, even after the 100 PendingCancel parent clears, 900 + 120 > 1000,
     // so the cancelable child sell is canceled immediately.
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -900.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -900.0);
     assert_eq!(
         runtime.collect_actor_intents(fair_value(100.0, true), &books()),
         vec![OrderIntent::CancelOrder {
@@ -1649,7 +2306,7 @@ fn runtime_short_limit_for_modify_counts_parent_and_replacement_sell_quantity() 
 
     let mut runtime = StrategyRuntime::new(state);
     // 780 short + 100 resting + 120 replacement = 1000, which fits.
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -780.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -780.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(StaticIntentActor::new(
@@ -1690,7 +2347,7 @@ fn runtime_short_limit_for_modify_counts_parent_and_replacement_sell_quantity() 
     );
     // At -880 short, 880 + 100 resting + 120 replacement = 1100 > 1000, so
     // ModifyLimit degrades to Cancel until the parent leaves the book.
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -880.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -880.0);
     assert_eq!(
         runtime.collect_actor_intents(fair_value(100.0, true), &books()),
         vec![OrderIntent::Cancel {
@@ -1708,7 +2365,7 @@ fn runtime_short_limit_converts_blocked_modify_to_cancel() {
     let mut runtime = StrategyRuntime::new(state);
     // Position -950 plus resting sell 100 already exceeds max_short_position 1000:
     // a ModifyLimit trying to reprice the resting sell is blocked and must cancel it.
-    runtime.set_position_for_instrument("KURU1.MONUSDC", -950.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), -950.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(StaticIntentActor::new(
@@ -2243,6 +2900,392 @@ fn quoter_submit(side: Side, price: f64) -> OrderIntent {
 }
 
 #[test]
+fn edge_signal_alone_maintains_reprices_pulls_and_restores_quotes() {
+    let mut config = starting_position_config(&[quoter_config_json("Quoter:q1", "KURU1.MONUSDC")]);
+    let edge = SignalId::from("Midpoint:edge");
+    let mut signal = config.signals[0].clone();
+    signal.id = Some(edge.clone());
+    config.signals.push(signal);
+    let monte_config::ActorConfig::Quoter(actor) = &mut config.actors[0] else {
+        unreachable!()
+    };
+    actor.baseline_edge_bps = monte_config::EdgeConfig::Signal(edge.clone());
+    actor.post_only = false;
+    let mut runtime =
+        StrategyRuntime::from_config(&config, &RuntimeBuildOptions::new(0.01)).unwrap();
+    runtime.state = flat_state(DrawdownParams::new(500.0, 1500.0));
+    runtime.actors_mut()[0].resting_orders = [(Side::Buy, 99.98), (Side::Sell, 100.02)]
+        .map(|(side, price)| RestingOrder {
+            internal_order_id: InternalOrderId::from(format!("resting-{price}")),
+            side,
+            price,
+            remaining_quantity: 1000.0,
+            filled_quantity: 0.0,
+            status: ActorOrderStatus::Resting,
+            parent_internal_order_id: None,
+            modify_group: None,
+        })
+        .to_vec();
+
+    let mut values = BTreeMap::from([
+        (SignalId::from("Midpoint:fair"), fair_value(100.0, true)),
+        (edge.clone(), fair_value(2.5, true)),
+    ]);
+    let update = |runtime: &StrategyRuntime,
+                  values: &BTreeMap<SignalId, SignalSnapshot>,
+                  validity_changed: bool| {
+        let notifications = [SignalNotification {
+            id: edge.clone(),
+            update: SignalUpdate {
+                value_dirty: !validity_changed,
+                validity_changed,
+            },
+        }];
+        assert_eq!(runtime.single_valuation_update(&notifications), None);
+        assert!(runtime.actor_valuation_notifications_changed(&notifications));
+        runtime.collect_actor_intents_from_updates(values, &books(), &notifications, false)
+    };
+    assert!(!runtime.holds_quotes(&values));
+    assert!(update(&runtime, &values, false).is_empty());
+    values.insert(edge.clone(), fair_value(6.0, true));
+    let repriced = update(&runtime, &values, false);
+    assert!(repriced.contains(&quoter_submit(Side::Buy, 99.94)));
+    assert!(repriced.contains(&quoter_submit(Side::Sell, 100.06)));
+
+    for snapshot in [
+        None,
+        Some(fair_value(f64::NAN, true)),
+        Some(fair_value(f64::INFINITY, true)),
+        Some(fair_value(6.0, false)),
+    ] {
+        values.remove(&edge);
+        if let Some(snapshot) = snapshot {
+            values.insert(edge.clone(), snapshot);
+        }
+        assert!(matches!(
+            update(&runtime, &values, true).as_slice(),
+            [OrderIntent::CancelAllForActor { .. }]
+        ));
+    }
+    runtime.actors_mut()[0].resting_orders.clear();
+    values.insert(edge.clone(), fair_value(6.0, true));
+    assert_eq!(
+        update(&runtime, &values, true),
+        vec![
+            quoter_submit(Side::Buy, 99.94),
+            quoter_submit(Side::Sell, 100.06)
+        ]
+    );
+}
+
+/// A Quoter resting `levels` accepted quotes per side around fair value 100,
+/// at 101 bps when `edge` is the midpoint of `reference_packet`'s book.
+fn edge_signal_engine(mode: &str, levels: usize, edge: &str) -> StrategyEngine {
+    let json = r#"{
+        "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
+            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":"EDGE",
+            "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
+            "iterations_max":4,"prop_maintain":0.1,"post_only":true,"price_change_mode":"MODE",
+            "num_levels":LEVELS,"level_spacing":0.1}],
+        "signals": [
+            {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
+            {"type":"Midpoint","id":"Midpoint:edge","instrument":"OKX.MONUSDT"},
+            {"type":"Accumulator","id":"Accumulator:edge","input_signal":"Midpoint:edge",
+                "snap_signal":"Midpoint:edge","invalid_as_zero":false},
+            {"type":"PreviousPacket","id":"PreviousPacket:edge","input_signal":"Midpoint:edge"},
+            {"type":"TimeClock","id":"TimeClock:1","interval_seconds":1},
+            {"type":"Expression","id":"Expression:clock","expression":"101 + 99 * s0",
+                "signals":["TimeClock:1"]}
+        ],
+        "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},
+            {"instrument":"OKX.MONUSDT"}],
+        "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,
+            "pnl_mark_resume_delay_seconds":0}
+    }"#
+    .replace("MODE", mode)
+    .replace("EDGE", edge)
+    .replace("LEVELS", &levels.to_string());
+    let mut engine = StrategyEngine::from_config(
+        &StrategyConfig::from_json(&json).unwrap(),
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            1,
+            "KURU2.MONUSDC",
+            [FeedBookLevel::aggregate(90., 10.)],
+            [FeedBookLevel::aggregate(110., 10.)],
+        )))
+        .unwrap();
+    move_reference_engine_fair(&mut engine, 2, 100.);
+    let mut quote = || {
+        engine
+            .on_market_data_packet(reference_packet(3, Some(102.)))
+            .unwrap()
+            .order_requests
+    };
+    let mut quotes = quote();
+    if edge == "PreviousPacket:edge" {
+        // Its first value appears in cleanup, so the next packet quotes.
+        assert!(quotes.is_empty());
+        quotes = quote();
+    }
+    assert_eq!(quotes.len(), 2 * levels, "{mode}");
+    for (i, request) in quotes.iter().enumerate() {
+        engine
+            .on_order_event(OrderEvent::Accepted {
+                timestamp: 4,
+                internal_order_id: request.internal_order_id().clone(),
+                venue_order_id: VenueOrderId::from(format!("v{i}")),
+                transaction_hash: None,
+            })
+            .unwrap();
+    }
+    engine
+}
+
+fn answer_cancel(
+    engine: &mut StrategyEngine,
+    id: &InternalOrderId,
+    accepted: bool,
+) -> Vec<OrderRequest> {
+    let event = if accepted {
+        OrderEvent::CancelAccepted {
+            timestamp: 7,
+            internal_order_id: id.clone(),
+            transaction_hash: None,
+        }
+    } else {
+        OrderEvent::CancelRejected {
+            timestamp: 7,
+            internal_order_id: id.clone(),
+            reason: RejectReason::VenueError("refused".into()),
+            transaction_hash: None,
+        }
+    };
+    engine
+        .on_order_event(event)
+        .unwrap()
+        .order_requests
+        .to_vec()
+}
+
+#[test]
+fn a_refused_cancel_is_retried_while_the_edge_signal_is_invalid() {
+    for (mode, levels) in [
+        ("modify", 1),
+        ("cancel_and_submit", 1),
+        ("cancel_then_submit", 1),
+        ("submit_then_cancel", 1),
+        ("cancel_and_submit", 2),
+    ] {
+        let mut engine = edge_signal_engine(mode, levels, "Midpoint:edge");
+
+        // The edge's book loses its ask, so every quote is canceled. The venue refuses
+        // one cancel, and nothing else happens.
+        let cancels = engine
+            .on_market_data_packet(reference_packet(5, None))
+            .unwrap()
+            .order_requests;
+        assert_eq!(cancels.len(), 2 * levels, "{mode}");
+        let refused = cancels[0].internal_order_id().clone();
+        let retry = engine
+            .on_order_event(OrderEvent::CancelRejected {
+                timestamp: 6,
+                internal_order_id: refused.clone(),
+                reason: RejectReason::VenueError("refused".into()),
+                transaction_hash: None,
+            })
+            .unwrap()
+            .order_requests;
+        assert!(
+            matches!(retry.as_slice(), [OrderRequest::Cancel(cancel)]
+                if cancel.internal_order_id == refused),
+            "{mode} with {levels} level(s): {retry:?}"
+        );
+    }
+}
+
+#[test]
+fn quotes_return_when_the_edge_signal_recovers_before_its_cancels_are_accepted() {
+    for (mode, levels) in [
+        ("modify", 1),
+        ("cancel_and_submit", 1),
+        ("cancel_then_submit", 1),
+        ("submit_then_cancel", 1),
+        ("cancel_and_submit", 2),
+    ] {
+        let mut engine = edge_signal_engine(mode, levels, "Midpoint:edge");
+        let mut packet = |ts, ask| {
+            let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+            cycle.unwrap().order_requests
+        };
+        let cancels = packet(5, None);
+        assert_eq!(cancels.len(), 2 * levels, "{mode}");
+        let mut submits = packet(6, Some(102.));
+        for cancel in &cancels {
+            submits.extend(answer_cancel(&mut engine, cancel.internal_order_id(), true));
+        }
+        assert_eq!(submits.len(), 2 * levels, "{mode}: {submits:?}");
+        assert!(
+            submits.iter().all(|r| matches!(r, OrderRequest::Submit(_))),
+            "{mode}: {submits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_cancel_reprices_the_quote_once_the_edge_signal_has_recovered() {
+    let mut engine = edge_signal_engine("modify", 1, "Midpoint:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    let cancels = packet(5, None);
+    // The edge returns at 150 bps, while both cancels are unanswered.
+    assert!(packet(6, Some(200.)).is_empty());
+    let refused = cancels[0].internal_order_id();
+    let requests = answer_cancel(&mut engine, refused, false);
+    assert!(
+        matches!(requests.as_slice(), [OrderRequest::Replace(replace)]
+            if &replace.cancel.internal_order_id == refused),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn a_modify_to_a_new_edge_refused_as_not_live_is_not_resent() {
+    // The answers for a modify's two orders can arrive in separate polls.
+    for poll_size in [1, 2] {
+        let mut engine = edge_signal_engine("modify", 1, "Midpoint:edge");
+        let modifies = engine
+            .on_market_data_packet(reference_packet(5, Some(200.)))
+            .unwrap()
+            .order_requests;
+        assert_eq!(modifies.len(), 2);
+        for request in &modifies {
+            let OrderRequest::Replace(replace) = request else {
+                panic!("{request:?}")
+            };
+            let reason = RejectReason::OrderNotLive("not sent yet".into());
+            let events = replace.replacement().rejected(6, reason, None);
+            for poll in events.chunks(poll_size) {
+                let cycles = engine.on_order_events(poll.to_vec()).unwrap();
+                assert!(
+                    cycles.iter().all(|cycle| cycle.order_requests.is_empty()),
+                    "poll size {poll_size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quotes_return_when_the_edge_signal_recovers_before_its_cancels_roll_back() {
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "Midpoint:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    let cancels = packet(5, None);
+    assert!(packet(6, Some(102.)).is_empty());
+    let rolled_back = cancels
+        .iter()
+        .map(|cancel| OrderEvent::CancelRejected {
+            timestamp: 7,
+            internal_order_id: cancel.internal_order_id().clone(),
+            reason: RejectReason::BatchRolledBack,
+            transaction_hash: None,
+        })
+        .collect();
+    let retries: Vec<_> = engine
+        .on_order_events(rolled_back)
+        .unwrap()
+        .into_iter()
+        .flat_map(|cycle| cycle.order_requests)
+        .collect();
+    assert_eq!(retries.len(), 2, "{retries:?}");
+    for retry in &retries {
+        assert!(matches!(retry, OrderRequest::Cancel(_)), "{retry:?}");
+        let requests = answer_cancel(&mut engine, retry.internal_order_id(), true);
+        assert!(
+            matches!(requests.as_slice(), [OrderRequest::Submit(_)]),
+            "{requests:?}"
+        );
+    }
+}
+
+fn submit_prices(requests: &[OrderRequest]) -> Vec<f64> {
+    requests
+        .iter()
+        .filter_map(|request| match request {
+            OrderRequest::Submit(submit) => Some(submit.price),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_edge_signal_change_during_cleanup_reprices_and_pulls_quotes_at_the_next_packet() {
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "PreviousPacket:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    // The midpoint moves from 101 to 200, but cleanup exposes it only after
+    // this packet's decisions.
+    assert!(packet(5, Some(300.)).is_empty());
+    let requests = packet(6, Some(300.));
+    assert_eq!(submit_prices(&requests), [98.0, 102.0], "{requests:?}");
+    assert!(packet(7, Some(300.)).is_empty(), "woken once per change");
+
+    assert!(packet(8, None).is_empty());
+    let requests = packet(9, None);
+    assert!(
+        requests.len() == 2
+            && requests
+                .iter()
+                .all(|r| matches!(r, OrderRequest::Cancel(_))),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn an_edge_signal_reset_by_time_clock_cleanup_reprices_quotes_at_the_next_packet() {
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "Expression:clock");
+    let ticked = engine.on_time_clock(5, &[1_000_000_000]).unwrap();
+    assert_eq!(submit_prices(&ticked.order_requests), [98.0, 102.0]);
+    let reset = engine
+        .on_market_data_packet(reference_packet(6, Some(102.)))
+        .unwrap();
+    assert_eq!(submit_prices(&reset.order_requests), [98.9, 101.1]);
+}
+
+#[test]
+fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
+    // The `Accumulator` adds the reference midpoint at the end of each packet,
+    // so its second packet raises the edge from 101 to 202 bps.
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "Accumulator:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    let requests = packet(5, Some(102.));
+    assert_eq!(submit_prices(&requests), [97.9, 102.1], "{requests:?}");
+    // Without a midpoint the sum is invalid, so both new quotes are canceled.
+    let requests = packet(6, None);
+    assert!(
+        requests.len() == 2
+            && requests
+                .iter()
+                .all(|r| matches!(r, OrderRequest::Cancel(_))),
+        "{requests:?}"
+    );
+}
+
+#[test]
 fn a_side_valuation_change_alone_wakes_the_quoter_and_prices_its_side() {
     let (runtime, fair_values) = side_valuation_runtime(101.0, true, vec![]);
     let notifications = [SignalNotification {
@@ -2620,7 +3663,7 @@ fn market_data_engine_processes_each_update_in_a_packet() {
 
 #[test]
 fn market_data_engine_cleans_supported_feed_books_on_trade_with_synthetic_book_cycle() {
-    let instrument = InstrumentId::from("BINANCE.MONUSDTP");
+    let instrument = InstrumentId::from("BYBIT.MONUSDTP");
     let signal_id = SignalId::from("BookField:ask_quantity");
     let configs = [SignalConfig {
         id: Some(signal_id.clone()),
@@ -3345,6 +4388,120 @@ fn the_runtime_starts_at_the_positions_its_build_options_give() {
 }
 
 #[test]
+fn correcting_inventory_with_a_cash_adjustment_preserves_marked_pnl() {
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let config = starting_position_config(&[quoter_config_json("Quoter:kuru", "KURU1.MONUSDC")]);
+    let options = RuntimeBuildOptions::new(0.01).with_starting_position(instrument.clone(), 100.0);
+    let mut runtime = StrategyRuntime::from_config(&config, &options).unwrap();
+    let mark = 20.0;
+    let marks = BTreeMap::from([(instrument.clone(), mark)]);
+    let starting = runtime.starting_position_value(&marks).unwrap();
+    let before = runtime
+        .state
+        .mark_to_position_value_at(mark, starting, starting, 1)
+        .unwrap();
+
+    // The caller books the cash leg once, even if a snapshot is repeated.
+    for timestamp in [2, 3] {
+        let change = 105.0 - runtime.position_for_instrument(&instrument);
+        runtime.state.quote_pnl -= change * mark;
+        assert!(runtime.set_position_for_instrument(&instrument, 105.0));
+        let value = runtime.position_value(&marks).unwrap();
+        assert_eq!(value, 2100.0);
+        assert_eq!(runtime.starting_position_value(&marks), Some(starting));
+        assert_eq!(runtime.state.quote_pnl, -100.0);
+        let after = runtime
+            .state
+            .mark_to_position_value_at(mark, value, starting, timestamp);
+        assert_eq!(after, Some(before));
+    }
+
+    runtime.apply_fill(&instrument, Fill::new(Side::Sell, mark, 2.0, 0.5));
+    assert_eq!(runtime.position_for_instrument(&instrument), 103.0);
+    assert_eq!(runtime.state.quote_pnl, -60.5);
+}
+
+#[test]
+fn position_correction_requires_a_finite_quantity_but_not_a_mark() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let other = InstrumentId::from("CRYSTAL.MONUSDC");
+    let state = runtime.state.clone();
+    assert!(runtime.set_position_for_instrument(&other, 7.0));
+    assert!(runtime.set_position_for_instrument(&instrument, -4.0));
+    assert_eq!(runtime.position_value(&BTreeMap::new()), None);
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!runtime.set_position_for_instrument(&instrument, invalid));
+        assert_eq!(runtime.position_for_instrument(&instrument), -4.0);
+    }
+    assert!(runtime.set_position_for_instrument(&instrument, 0.0));
+    assert_eq!(runtime.position_for_instrument(&instrument), 0.0);
+    assert_eq!(runtime.position_for_instrument(&other), 7.0);
+    assert!(runtime.starting_positions_by_instrument().is_empty());
+    assert_eq!(runtime.state, state);
+}
+
+#[test]
+fn inventory_adjustment_preserves_a_fill_in_either_order() {
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let config = starting_position_config(&[quoter_config_json("Quoter:kuru", "KURU1.MONUSDC")]);
+    let options = RuntimeBuildOptions::new(0.01).with_starting_position(instrument.clone(), 100.0);
+    for adjust_first in [true, false] {
+        let mut runtime = StrategyRuntime::from_config(&config, &options).unwrap();
+        let mut expected = runtime.state.clone();
+        let fill = Fill::new(Side::Buy, 20.0, 10.0, 0.5);
+        expected.apply_fill(fill);
+        if adjust_first {
+            assert!(runtime.adjust_position_for_instrument(&instrument, 5.0));
+        }
+        runtime.apply_fill(&instrument, fill);
+        if !adjust_first {
+            assert!(runtime.adjust_position_for_instrument(&instrument, 5.0));
+        }
+        assert_eq!(runtime.position_for_instrument(&instrument), 115.0);
+        assert_eq!(
+            runtime.starting_positions_by_instrument()[&instrument],
+            100.0
+        );
+        assert_eq!(runtime.state, expected);
+    }
+}
+
+#[test]
+fn zero_inventory_adjustment_does_not_require_a_new_mark() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let other = InstrumentId::from("CRYSTAL.MONUSDC");
+    assert!(runtime.set_position_for_instrument(&instrument, 2.0));
+    let marks = BTreeMap::from([(instrument, 20.0)]);
+    let traded = runtime.traded_instruments();
+
+    for delta in [0.0, -0.0] {
+        assert!(runtime.adjust_position_for_instrument(&other, delta));
+        assert_eq!(runtime.traded_instruments(), traded);
+        assert_eq!(runtime.position_value(&marks), Some(40.0));
+    }
+}
+
+#[test]
+fn inventory_adjustments_accumulate_and_reject_non_finite_results() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let other = InstrumentId::from("CRYSTAL.MONUSDC");
+    for expected in [-2.0, -4.0] {
+        assert!(runtime.adjust_position_for_instrument(&other, -2.0));
+        assert_eq!(runtime.position_for_instrument(&other), expected);
+    }
+    assert!(runtime.adjust_position_for_instrument(&instrument, f64::MAX));
+    let positions = runtime.positions_by_instrument().clone();
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+        assert!(!runtime.adjust_position_for_instrument(&instrument, invalid));
+        assert_eq!(runtime.positions_by_instrument(), &positions);
+    }
+    assert_eq!(runtime.position_for_instrument(&other), -4.0);
+}
+
+#[test]
 fn a_non_finite_starting_position_is_rejected() {
     let config = starting_position_config(&[quoter_config_json("Quoter:kuru", "KURU1.MONUSDC")]);
     let options = RuntimeBuildOptions::new(0.01).with_starting_position("KURU1.MONUSDC", f64::NAN);
@@ -3360,6 +4517,201 @@ fn a_non_finite_starting_position_is_rejected() {
             ..
         }
     ));
+}
+
+/// OKX's AAVE swap takes 0.1 contracts of 0.1 AAVE, which floating point
+/// multiplies to a hair above 0.01.
+#[test]
+fn the_venues_own_minimum_quantity_is_accepted() {
+    let quoter = quoter_config_json("Quoter:kuru", "KURU1.MONUSDC")
+        .replace("\"quantity\": 1000", "\"quantity\": 0.01");
+    let minimum = 0.1 * 0.1;
+    let options = RuntimeBuildOptions::new(0.01).with_order_rules(
+        "KURU1.MONUSDC",
+        monte_actors::OrderSizeRules {
+            size_units: Some(1.0 / minimum),
+            min_notional: 0.0,
+            min_quantity: minimum,
+        },
+    );
+    StrategyRuntime::from_config(&starting_position_config(&[quoter]), &options).unwrap();
+}
+
+/// A strategy in `ReducePosition` holding `position` on `instrument`, whose
+/// venue has a minimum order value of 5, built from `actors`.
+fn reducing_under_a_minimum_of_5(
+    instrument: &str,
+    actors: &[String],
+    position: f64,
+) -> StrategyRuntime {
+    let options = RuntimeBuildOptions::new(0.01)
+        .with_order_rules(
+            instrument,
+            OrderSizeRules {
+                size_units: None,
+                min_notional: 5.0,
+                min_quantity: 0.0,
+            },
+        )
+        .with_starting_position(instrument, position);
+    let mut runtime =
+        StrategyRuntime::from_config(&starting_position_config(actors), &options).unwrap();
+    runtime.state.mode = StrategyMode::ReducePosition;
+    runtime
+}
+
+fn aggressor_config_json(id: &str, instrument: &str) -> String {
+    format!(
+        r#"{{
+          "id": "{id}",
+          "type": "Aggressor",
+          "valuation": "Midpoint:fair",
+          "instrument": "{instrument}",
+          "quantity": 1000,
+          "iterations_max": 100,
+          "baseline_edge_bps": 2,
+          "prop_skew_entry": 0.5,
+          "prop_skew_exit": 0.25
+        }}"#
+    )
+}
+
+#[test]
+fn aftermath_reducing_bid_uses_the_same_mark_as_flatness() {
+    let instrument = "AFPERPS.SUIUSDCP";
+    let config = starting_position_config(&[quoter_config_json("Quoter:q", instrument)]);
+    let options = RuntimeBuildOptions::new(0.01)
+        .with_order_rules(
+            instrument,
+            OrderSizeRules {
+                size_units: Some(1000.0),
+                min_quantity: 0.001,
+                min_notional: 1.0,
+            },
+        )
+        .with_starting_position(instrument, -0.01);
+    let mut runtime = StrategyRuntime::from_config(&config, &options).unwrap();
+    runtime.state.mode = StrategyMode::ReducePosition;
+    let id = InstrumentId::from(instrument);
+    let books = BTreeMap::from([(
+        id.clone(),
+        BookEvent::new(
+            instrument,
+            vec![BookLevel::new(99.98, 1.0)],
+            vec![BookLevel::new(100.02, 1.0)],
+        ),
+    )]);
+    let fair = BTreeMap::from([(
+        SignalId::from("Midpoint:fair"),
+        SignalSnapshot {
+            value: SignalValue::Number(100.0),
+            is_valid: true,
+        },
+    )]);
+    // A lower mark must not permanently raise the minimum quantity.
+    for mark in [99.99, 100.01, 100.0, 99.99] {
+        let marks = BTreeMap::from([(id.clone(), mark)]);
+        runtime.update_minimum_marks(Some(&marks));
+        let intents = runtime.collect_actor_intents_from_updates(&fair, &books, &[], true);
+        if mark >= 100.0 {
+            assert!(runtime.untradable_leftovers(&marks).is_none());
+            assert!(
+                matches!(intents.as_slice(), [OrderIntent::SubmitLimit {
+                    side: Side::Buy, price, quantity: 0.01, ..
+                }] if *price < 100.0),
+                "{intents:?}"
+            );
+        } else {
+            assert!(runtime.untradable_leftovers(&marks).is_some());
+            assert!(intents.is_empty());
+        }
+    }
+}
+
+#[test]
+fn aftermath_aggressor_needs_a_valid_mark_even_with_a_high_bid() {
+    let instrument = "AFPERPS.SUIUSDCP";
+    let actor = aggressor_config_json("Aggressor:a", instrument);
+    let mut runtime = reducing_under_a_minimum_of_5(instrument, &[actor], 0.05);
+    let id = InstrumentId::from(instrument);
+    let books = BTreeMap::from([(
+        id.clone(),
+        BookEvent::new(
+            instrument,
+            vec![BookLevel::new(102.0, 700.0)],
+            vec![BookLevel::new(103.0, 600.0)],
+        ),
+    )]);
+    let fair = BTreeMap::from([(
+        SignalId::from("Midpoint:fair"),
+        SignalSnapshot {
+            value: SignalValue::Number(100.0),
+            is_valid: true,
+        },
+    )]);
+    for mark in [Some(100.0), None, Some(0.0), Some(99.99)] {
+        let marks = mark.map(|price| BTreeMap::from([(id.clone(), price)]));
+        runtime.update_minimum_marks(marks.as_ref());
+        let intents = runtime.collect_actor_intents_from_updates(&fair, &books, &[], true);
+        assert_eq!(intents.len(), usize::from(mark == Some(100.0)), "{mark:?}");
+    }
+}
+
+/// Crystal's minimum order value covers only resting orders, so an Aggressor
+/// sells a leftover worth less. Elsewhere the minimum covers IOC orders too.
+#[test]
+fn an_aggressor_trades_under_a_minimum_that_covers_only_resting_orders() {
+    for (instrument, expected) in [("CRYSTAL.MONUSDC", vec![0.04]), ("KURU1.MONUSDC", vec![])] {
+        let runtime = reducing_under_a_minimum_of_5(
+            instrument,
+            &[aggressor_config_json("Aggressor:a", instrument)],
+            0.04,
+        );
+        let books = BTreeMap::from([(
+            InstrumentId::from(instrument),
+            BookEvent::new(
+                instrument,
+                vec![BookLevel::new(102.0, 700.0)],
+                vec![BookLevel::new(103.0, 600.0)],
+            ),
+        )]);
+        let fair_values = BTreeMap::from([(
+            SignalId::from("Midpoint:fair"),
+            SignalSnapshot {
+                value: SignalValue::Number(100.0),
+                is_valid: true,
+            },
+        )]);
+        let quantities: Vec<f64> = runtime
+            .collect_actor_intents_from_updates(&fair_values, &books, &[], true)
+            .into_iter()
+            .map(|intent| match intent {
+                OrderIntent::SubmitIoc { quantity, .. } => quantity,
+                other => panic!("unexpected intent {other:?}"),
+            })
+            .collect();
+        assert_eq!(quantities, expected, "{instrument}");
+    }
+}
+
+/// A leftover worth less than Crystal's minimum is flat only if no Aggressor
+/// can trade it. Float residue always is.
+#[test]
+fn a_leftover_an_aggressor_can_trade_is_not_flat() {
+    let crystal = "CRYSTAL.MONUSDC";
+    let quoter = || quoter_config_json("Quoter:q", crystal);
+    let aggressor = || aggressor_config_json("Aggressor:a", crystal);
+    for (actors, position, expected) in [
+        (vec![quoter()], 0.04, StrategyMode::Stopped),
+        (vec![aggressor()], 0.04, StrategyMode::ReducePosition),
+        (vec![quoter(), aggressor()], 0.04, StrategyMode::ReducePosition),
+        (vec![quoter(), aggressor()], 1e-13, StrategyMode::Stopped),
+    ] {
+        let mut runtime = reducing_under_a_minimum_of_5(crystal, &actors, position);
+        let marks = BTreeMap::from([(InstrumentId::from(crystal), 100.0)]);
+        runtime.stop_reduce_position_when_flat(false, Some(&marks));
+        assert_eq!(runtime.state.mode, expected, "{position} with {actors:?}");
+    }
 }
 
 /// A configured order size is sent as it is, never rounded, so one off the
@@ -4083,6 +5435,80 @@ fn engine_uses_strategy_pnl_mark_signal() {
     );
 }
 
+/// With no `pnl_mark_signal`, a Quoter priced off a reference still marks its
+/// position to the book it trades.
+#[test]
+fn an_unset_pnl_mark_reads_the_traded_book_not_the_valuation() {
+    let mut config = quoter_with_reference_feed_config("");
+    config.pnl_mark_signal = None;
+    let build = |config: &StrategyConfig| {
+        StrategyEngine::from_config(
+            config,
+            &RuntimeBuildOptions::new(0.01),
+            &SignalRegistry::with_builtins(),
+        )
+    };
+    let traded = InstrumentId::from("KURU1.MONUSDC");
+    let mut engine = build(&config).unwrap();
+    for (instrument, bid, ask) in [("REF.MONUSDC", 199.0, 201.0), ("KURU1.MONUSDC", 99.0, 101.0)] {
+        engine
+            .on_market_data_packet(MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                BookSnapshot::new(
+                    1,
+                    instrument,
+                    [FeedBookLevel::aggregate(bid, 10.0)],
+                    [FeedBookLevel::aggregate(ask, 10.0)],
+                ),
+            )]))
+            .unwrap();
+    }
+    assert_eq!(
+        engine.pnl_mark_values(),
+        Some(BTreeMap::from([(traded.clone(), 100.0)]))
+    );
+
+    // Without a book it can count on, that mark would leave the strategy
+    // paused, so the build is refused.
+    let refused = Some(StrategyEngineBuildError::DefaultPnlMark(
+        DefaultPnlMarkError::NeedsBook(traded.clone()),
+    ));
+    let mut no_feed = config.clone();
+    no_feed
+        .feeds
+        .retain(|feed| feed.params["instrument"] != "KURU1.MONUSDC");
+    assert_eq!(build(&no_feed).err(), refused);
+    let mut book_not_needed = config;
+    book_not_needed.feed_settings.insert(
+        traded,
+        FeedSettings {
+            requires_book: false,
+            ..FeedSettings::default()
+        },
+    );
+    assert_eq!(build(&book_not_needed).err(), refused);
+}
+
+/// A feed still named by a renamed venue's old prefix is the traded book.
+#[test]
+fn an_unset_pnl_mark_accepts_a_feed_under_its_old_venue_name() {
+    let mut config = quoter_on_with_reference_feed_config("KURU.MONUSDC", "");
+    config.pnl_mark_signal = None;
+    assert_eq!(config.feeds[0].params["instrument"], "KURU.MONUSDC");
+    let engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.pnl_mark_signals,
+        BTreeMap::from([(
+            InstrumentId::from("KURU1.MONUSDC"),
+            SignalId::from("Microprice:pnl_mark_KURU1_MONUSDC"),
+        )])
+    );
+}
+
 #[test]
 fn engine_accepts_instrument_pnl_mark_signal_map() {
     let config = StrategyConfig::from_json(
@@ -4173,50 +5599,46 @@ fn engine_accepts_instrument_pnl_mark_signal_map() {
     );
 }
 
-#[test]
-fn engine_processes_book_events_through_valuation_and_strategy() {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:engine",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
+fn quoter_config(actor_id: &str) -> StrategyConfig {
+    let config = serde_json::json!({
+        "actors": [{
+            "id": actor_id,
+            "type": "Quoter",
+            "valuation": "Midpoint:fair",
+            "instrument": "KURU1.MONUSDC",
+            "quantity": 1000,
+            "iterations_widen": 50,
+            "iterations_max": 100,
+            "baseline_edge_bps": 2,
+            "prop_skew_entry": 0.5,
+            "prop_skew_exit": 0.25,
+            "prop_maintain": 0.3
+        }],
+        "signals": [{"id": "Midpoint:fair", "type": "Midpoint", "instrument": "REF.MONUSDC"}],
+        "feeds": [{"instrument": "KURU1.MONUSDC"}, {"instrument": "REF.MONUSDC"}],
+        "pnl_mark_signal": "Midpoint:fair",
+        "pnl_monitor_params": {
             "drawdown_reduce": 500,
             "drawdown_shutdown": 1500,
             "pnl_mark_resume_delay_seconds": 0
-          }
         }
-        "#,
+    });
+    StrategyConfig::from_json(&config.to_string()).unwrap()
+}
+
+pub(crate) fn runner_engine() -> StrategyEngine {
+    let config = quoter_config("Quoter:runner");
+    StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:runner"),
+        &SignalRegistry::with_builtins(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn engine_processes_book_events_through_valuation_and_strategy() {
+    let config = quoter_config("Quoter:engine");
     let mut engine = StrategyEngine::from_config(
         &config,
         &RuntimeBuildOptions::new(0.01),
@@ -4468,48 +5890,7 @@ fn reject_buy_quote(
 /// quotes both sides around 100, and the venue accepts its ask (venue order
 /// ID `ask`). Returns the pending bid's ID and price.
 fn quote_with_ask_resting(options: RuntimeBuildOptions) -> (StrategyEngine, InternalOrderId, f64) {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:engine",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
-            "drawdown_reduce": 500,
-            "drawdown_shutdown": 1500,
-            "pnl_mark_resume_delay_seconds": 0
-          }
-        }
-        "#,
-    )
-    .unwrap();
+    let config = quoter_config("Quoter:engine");
     let mut engine =
         StrategyEngine::from_config(&config, &options, &SignalRegistry::with_builtins()).unwrap();
     seed_feeds(&mut engine);
@@ -4992,48 +6373,7 @@ fn submit_then_cancel_cancels_stale_order_during_side_block_and_requotes_on_dead
 
 #[test]
 fn engine_action_records_carry_only_the_actors_instrument_position() {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:engine",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
-            "drawdown_reduce": 500,
-            "drawdown_shutdown": 1500,
-            "pnl_mark_resume_delay_seconds": 0
-          }
-        }
-        "#,
-    )
-    .unwrap();
+    let config = quoter_config("Quoter:engine");
     let mut engine = StrategyEngine::from_config(
         &config,
         &RuntimeBuildOptions::new(0.01),
@@ -5174,6 +6514,7 @@ fn seeded_packet_probe() -> (StrategyEngine, SignalId) {
             InstrumentId::from("KURU1.MONUSDC"),
             fair_signal.clone(),
         )]),
+        redemption_prices: BTreeMap::new(),
         resting_order_sync: crate::RestingOrderSync::Full,
         own_resting_order_instruments: Vec::new(),
         own_resting_orders_dirty: true,
@@ -5251,48 +6592,7 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
 
 #[test]
 fn engine_warmup_updates_market_data_without_trading() {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:engine",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
-            "drawdown_reduce": 500,
-            "drawdown_shutdown": 1500,
-            "pnl_mark_resume_delay_seconds": 0
-          }
-        }
-        "#,
-    )
-    .unwrap();
+    let config = quoter_config("Quoter:engine");
     let mut engine = StrategyEngine::from_config(
         &config,
         &RuntimeBuildOptions::new(0.01),
@@ -5491,48 +6791,7 @@ fn engine_time_clock_updates_clocked_valuation_and_trades_after_start() {
 
 #[test]
 fn engine_applies_order_events_to_execution_and_strategy_state() {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:engine",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
-            "drawdown_reduce": 500,
-            "drawdown_shutdown": 1500,
-            "pnl_mark_resume_delay_seconds": 0
-          }
-        }
-        "#,
-    )
-    .unwrap();
+    let config = quoter_config("Quoter:engine");
     let mut engine = StrategyEngine::from_config(
         &config,
         &RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:engine"),
@@ -5684,54 +6943,7 @@ fn engine_applies_order_events_to_execution_and_strategy_state() {
 
 #[test]
 fn runner_dispatches_requests_and_writes_post_trade_records() {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:runner",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
-            "drawdown_reduce": 500,
-            "drawdown_shutdown": 1500,
-            "pnl_mark_resume_delay_seconds": 0
-          }
-        }
-        "#,
-    )
-    .unwrap();
-    let engine = StrategyEngine::from_config(
-        &config,
-        &RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:runner"),
-        &SignalRegistry::with_builtins(),
-    )
-    .unwrap();
+    let engine = runner_engine();
     let mut runner = StrategyRunner::new(
         engine,
         RecordingExecutionVenue::new(),
@@ -6010,6 +7222,13 @@ fn a_shared_cycle_holds_for_a_crossed_feed_the_shared_books_omit() {
     );
     assert_eq!(crossed.order_requests.len(), 2);
 
+    // It counts as missing from the first cycle that saw it crossed.
+    shared_cycle(&mut engine, 5, &shared);
+    assert_eq!(
+        engine.missing_books_since(),
+        BTreeMap::from([(InstrumentId::from("REF.MONUSDC"), 4)])
+    );
+
     // Return to the all-valid fast path. It must clear the prior crossing,
     // including when another strategy's previously invalid feed recovers.
     for instrument in ["REF.MONUSDC", "OTHER.MONUSDC"] {
@@ -6022,6 +7241,7 @@ fn a_shared_cycle_holds_for_a_crossed_feed_the_shared_books_omit() {
     }
     shared_cycle(&mut engine, 6, &shared);
     assert!(engine.crossed_feeds().is_empty());
+    assert!(engine.missing_books_since().is_empty());
 }
 
 #[test]
@@ -6475,10 +7695,46 @@ fn a_stale_or_gapped_feed_holds_the_strategy_though_its_book_is_not_needed() {
     }
 }
 
+/// Every feed goes silent, so no cycle runs during the hold. The first update
+/// back moves neither a best price nor a Signal, and still restores the quotes
+/// the hold canceled.
+#[test]
+fn an_update_that_moves_nothing_restores_quotes_after_every_feed_was_held() {
+    let (mut runner, quotes) = runner_with_two_resting_quotes(true);
+    let feeds = ["KURU1.MONUSDC", "REF.MONUSDC"].map(InstrumentId::from);
+    for feed in &feeds {
+        assert!(runner.engine.market_data.set_feed_stale(feed, true));
+    }
+    let held = runner
+        .cancel_all_for_invalid_feed(7, ActionTriggerType::StaleFeed)
+        .unwrap();
+    assert_eq!(held.order_requests.len(), 2);
+    for id in &quotes {
+        runner.venue.push_event(OrderEvent::CancelAccepted {
+            timestamp: 8,
+            internal_order_id: id.clone(),
+            transaction_hash: None,
+        });
+    }
+    runner.poll_venue().unwrap();
+    assert!(!runner.engine.order_manager.has_open_orders());
+
+    for feed in &feeds {
+        assert!(runner.engine.market_data.set_feed_stale(feed, false));
+    }
+    let back = runner
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(9, Side::Buy, 90.0, 0.0, 10_000.0),
+        )
+        .unwrap();
+    assert_eq!(submits(&back.order_requests), 2);
+}
+
 /// A fill still reaches its Actor while a book the strategy does not need
 /// (`requires_book: false`) has been emptied, so the Actor requotes; were
-/// the book needed, the fill would cancel every order and no Actor would see
-/// it.
+/// the book needed, emptying it would cancel every order, and the fill
+/// would send nothing.
 #[test]
 fn a_fill_reaches_its_actor_while_a_book_the_strategy_does_not_need_is_empty() {
     for requires_book in [true, false] {
@@ -6494,13 +7750,21 @@ fn a_fill_reaches_its_actor_while_a_book_the_strategy_does_not_need_is_empty() {
                 Vec::<FeedBookLevel>::new(),
                 Vec::<FeedBookLevel>::new(),
             ));
-        runner
+        let emptied = runner
             .on_book_update(
                 "REF.MONUSDC",
                 BookUpdate::new(8, Side::Buy, 100.0, 10_000.0, 20_000.0),
             )
             .unwrap();
         assert_eq!(runner.engine.feeds_valid(), !requires_book);
+        assert_eq!(
+            (emptied.order_requests.iter())
+                .filter(|request| matches!(request, OrderRequest::Cancel(_)))
+                .count(),
+            if requires_book { 2 } else { 0 },
+            "emptying a book cancels both quotes only if it is needed, got {:?}",
+            emptied.order_requests
+        );
         let bid = runner
             .venue
             .requests()
@@ -6537,8 +7801,8 @@ fn a_fill_reaches_its_actor_while_a_book_the_strategy_does_not_need_is_empty() {
         if requires_book {
             assert_eq!(
                 (submits, cancels),
-                (0, 1),
-                "the fill cancels the other quote, got {after_fill:?}"
+                (0, 0),
+                "both quotes were already cancelled, got {after_fill:?}"
             );
         } else {
             assert!(
@@ -6546,6 +7810,87 @@ fn a_fill_reaches_its_actor_while_a_book_the_strategy_does_not_need_is_empty() {
                 "the Quoter saw the fill and requoted, got {after_fill:?}"
             );
         }
+    }
+}
+
+/// A failed batch leaves the quotes live. Retry until sent, then wait for the acks.
+#[test]
+fn a_refused_cancel_for_an_unusable_book_is_sent_again_on_the_next_cycle() {
+    for crossed in [false, true] {
+        let (runner, quotes) = runner_with_two_resting_quotes(true);
+        let mut runner = StrategyRunner::new(
+            runner.engine,
+            RefusingVenue {
+                inner: runner.venue,
+                refuse: true,
+            },
+            runner.post_trade_sink,
+        );
+        let (bids, asks) = if crossed {
+            (
+                vec![FeedBookLevel::aggregate(102.0, 10_000.0)],
+                vec![FeedBookLevel::aggregate(101.0, 10_000.0)],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        runner
+            .engine
+            .market_data
+            .on_book_snapshot(BookSnapshot::new(7, "KURU1.MONUSDC", bids, asks));
+        let reference =
+            |timestamp| BookUpdate::new(timestamp, Side::Buy, 100.0, 10_000.0, 20_000.0);
+        assert!(
+            runner.on_book_update("REF.MONUSDC", reference(8)).is_err(),
+            "crossed {crossed}: the venue refused the cancels"
+        );
+        assert!(!runner.engine.feeds_valid());
+
+        runner.venue.refuse = false;
+        let sent_before = runner.venue.inner.requests().len();
+        runner.on_book_update("REF.MONUSDC", reference(9)).unwrap();
+        runner.on_book_update("REF.MONUSDC", reference(10)).unwrap();
+        let cancelled: Vec<_> = (runner.venue.inner.requests()[sent_before..].iter())
+            .filter(|request| matches!(request, OrderRequest::Cancel(_)))
+            .map(|request| request.internal_order_id().clone())
+            .collect();
+        assert_eq!(
+            cancelled, quotes,
+            "crossed {crossed}: the next cycle cancels both quotes once, and the one after sends nothing"
+        );
+    }
+}
+
+struct RefusingVenue {
+    inner: RecordingExecutionVenue,
+    refuse: bool,
+}
+
+impl ExecutionVenue for RefusingVenue {
+    fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        self.inner.submit(request)
+    }
+
+    fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError> {
+        self.inner.cancel(request)
+    }
+
+    fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
+        self.inner.replace(request)
+    }
+
+    fn poll(&mut self) -> Vec<OrderEvent> {
+        self.inner.poll()
+    }
+
+    fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        if self.refuse {
+            return Err(BatchSendError {
+                error: ExecutionError::new("the command queue is full"),
+                sent_internal_order_ids: Vec::new(),
+            });
+        }
+        self.inner.send_batch(requests)
     }
 }
 
@@ -6921,6 +8266,7 @@ fn quoter_on_with_reference_feed_config(instrument: &str, quoter_fields: &str) -
               "instrument": "REF.MONUSDC"
             }}
           ],
+          "pnl_mark_signal": "Midpoint:fair",
           "pnl_monitor_params": {{
             "drawdown_reduce": 500,
             "drawdown_shutdown": 1500,
@@ -7121,11 +8467,15 @@ impl Actor for ProbeActor {
 
 struct OrderEventProbeActor {
     id: ActorId,
+    events: std::rc::Rc<std::cell::RefCell<Vec<ActorOrderEventKind>>>,
 }
 
 impl OrderEventProbeActor {
     fn new(id: impl Into<ActorId>) -> Self {
-        Self { id: id.into() }
+        Self {
+            id: id.into(),
+            events: Default::default(),
+        }
     }
 }
 
@@ -7142,10 +8492,11 @@ impl Actor for OrderEventProbeActor {
         Vec::new()
     }
 
-    fn on_order_event(&self, _ctx: &ActorContext, _event: &ActorOrderEvent) -> Vec<OrderIntent> {
+    fn on_order_event(&self, _ctx: &ActorContext, event: &ActorOrderEvent) -> Vec<OrderIntent> {
+        self.events.borrow_mut().push(event.event.clone());
         vec![OrderIntent::SubmitIoc {
             actor_id: self.id.clone(),
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
+            instrument: event.instrument.clone(),
             side: Side::Sell,
             limit_price: 100.0,
             quantity: 1.0,
@@ -7282,48 +8633,7 @@ fn assert_close(actual: f64, expected: f64) {
 
 #[test]
 fn strategy_quotes_only_once_every_feed_has_applied_a_snapshot() {
-    let config = StrategyConfig::from_json(
-        r#"
-        {
-          "actors": [
-            {
-              "id": "Quoter:engine",
-              "type": "Quoter",
-              "valuation": "Midpoint:fair",
-              "instrument": "KURU1.MONUSDC",
-              "quantity": 1000,
-              "iterations_widen": 50,
-              "iterations_max": 100,
-              "baseline_edge_bps": 2,
-              "prop_skew_entry": 0.5,
-              "prop_skew_exit": 0.25,
-              "prop_maintain": 0.3
-            }
-          ],
-          "signals": [
-            {
-              "id": "Midpoint:fair",
-              "type": "Midpoint",
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "feeds": [
-            {
-              "instrument": "KURU1.MONUSDC"
-            },
-            {
-              "instrument": "REF.MONUSDC"
-            }
-          ],
-          "pnl_monitor_params": {
-            "drawdown_reduce": 500,
-            "drawdown_shutdown": 1500,
-            "pnl_mark_resume_delay_seconds": 0
-          }
-        }
-        "#,
-    )
-    .unwrap();
+    let config = quoter_config("Quoter:engine");
     let mut engine = StrategyEngine::from_config(
         &config,
         &RuntimeBuildOptions::new(0.01),
@@ -7590,25 +8900,52 @@ fn shared_actor_notifications_match_per_case_decisions() {
 }
 
 #[test]
-fn a_single_mark_must_cover_every_position() {
+fn incomplete_pnl_marks_pause_trading_and_restart_the_resume_delay() {
     let shared = &runner_with_two_resting_quotes(true).0.engine.market_data;
     let mut engine = runner_with_two_resting_quotes(true).0.engine;
     let snapshots = shared.signal_snapshots_for(engine.fair_value_signal_ids());
     let books = shared.aggregate_books_for(engine.actor_instruments());
     let marks = engine.pnl_mark_values_from(&snapshots).unwrap();
     assert_eq!(marks.len(), 1);
-    let feeds = SharedFeeds::for_batch(shared).with_pnl_marks(&marks);
     engine
         .strategy
-        .set_position_for_instrument("REF.MONUSDC", 1.0);
-    for at in [10, 11] {
+        .state
+        .drawdown_params
+        .pnl_mark_resume_delay_ns = 5;
+    engine
+        .strategy
+        .set_position_for_instrument(&"REF.MONUSDC".into(), 1.0);
+    let mut incomplete = marks.clone();
+    incomplete.insert(InstrumentId::from("CRYSTAL.MONUSDC"), 1.0);
+    let mut complete = marks.clone();
+    complete.insert(InstrumentId::from("REF.MONUSDC"), 1.0);
+
+    // Exercise both single-mark mismatches, then interrupt recovery with
+    // multiple marks that still leave one position uncovered.
+    for (at, values, expected_mode) in [
+        (10, &marks, StrategyMode::NormalPaused),
+        (11, &marks, StrategyMode::NormalPaused),
+        (12, &complete, StrategyMode::NormalPaused),
+        (13, &incomplete, StrategyMode::NormalPaused),
+        (14, &complete, StrategyMode::NormalPaused),
+        (18, &complete, StrategyMode::NormalPaused),
+        (19, &complete, StrategyMode::Normal),
+    ] {
+        let feeds = SharedFeeds::for_batch(shared).with_pnl_marks(values);
         let cycle = engine
             .on_shared_market_data_cycle(at, 0, &[], &snapshots, &books, feeds)
             .unwrap();
-        assert!(cycle.metrics.is_none());
-        engine
-            .strategy
-            .set_position_for_instrument("KURU1.MONUSDC", 2.0);
+        assert_eq!(
+            cycle.metrics.is_some(),
+            values.contains_key(&InstrumentId::from("REF.MONUSDC")),
+            "at {at}"
+        );
+        assert_eq!(engine.strategy.state.mode, expected_mode, "at {at}");
+        if at == 10 {
+            engine
+                .strategy
+                .set_position_for_instrument(&"KURU1.MONUSDC".into(), 2.0);
+        }
     }
 }
 
@@ -7625,7 +8962,7 @@ fn borrowed_batch_marks_preserve_independent_inventory_and_cycle_outputs() {
         for engine in [&mut ordinary, &mut borrowed] {
             engine
                 .strategy
-                .set_position_for_instrument("KURU1.MONUSDC", position);
+                .set_position_for_instrument(&"KURU1.MONUSDC".into(), position);
         }
         let mut expected = ordinary
             .on_shared_market_data_cycle(time, 0, &[], &snapshots, &books, feeds)
@@ -7700,6 +9037,10 @@ fn pnl_mark_values_from_rejects_non_finite_marks() {
               "instrument": "CRYSTAL.MONUSDC"
             }
           ],
+          "pnl_mark_signal": {
+            "KURU1.MONUSDC": "Midpoint:kuru",
+            "CRYSTAL.MONUSDC": "Midpoint:crystal"
+          },
           "pnl_monitor_params": {
             "drawdown_reduce": 500,
             "drawdown_shutdown": 1500,
@@ -8116,7 +9457,8 @@ fn runner_with_resting_orders_and_emptied_book() -> (
             Vec::<FeedBookLevel>::new(),
         )))
         .unwrap();
-    assert!(unseed_cycle.order_requests.is_empty());
+    assert_eq!(unseed_cycle.order_requests.len(), 2);
+    assert_eq!(sent_cancel_ids(&runner), order_ids);
     assert!(!runner.engine.feeds_valid());
     (runner, order_ids)
 }
@@ -8151,8 +9493,7 @@ fn recorded_cancel_ids(
         .collect()
 }
 
-/// A lost diff's empty book snapshot leaves the quoted feed with no book; when
-/// the PnL mark then goes invalid, the pause cancels both resting orders. Each
+/// Losing the book cancels both quotes before the subsequent pause. Each
 /// cancel sent to the venue writes exactly one action record for that order,
 /// with an empty BBO, so a simulation's cancel count matches its actions.
 #[test]
@@ -8172,12 +9513,7 @@ fn runner_records_each_cancel_sent_while_the_quoted_book_is_empty() {
         runner.engine.strategy.state.mode,
         StrategyMode::NormalPaused
     );
-    assert!(
-        pause_cycle
-            .order_requests
-            .iter()
-            .all(|request| matches!(request, OrderRequest::Cancel(_)))
-    );
+    assert!(pause_cycle.order_requests.is_empty());
     let sent = sent_cancel_ids(&runner);
     assert_eq!(sent, order_ids);
     assert_eq!(recorded_cancel_ids(&runner), sent);
@@ -8185,7 +9521,7 @@ fn runner_records_each_cancel_sent_while_the_quoted_book_is_empty() {
         if let PostTradeRecord::Action(action) = record
             && action.action_type == ActionType::Cancel
         {
-            assert_eq!(action.trigger_type, ActionTriggerType::MarketData);
+            assert_eq!(action.trigger_type, ActionTriggerType::UnseededFeed);
             assert_eq!(action.bbo, monte_post_trade::BboRecord::default());
         }
     }
@@ -8203,8 +9539,7 @@ fn runner_records_each_cancel_sent_while_the_quoted_book_is_empty() {
 }
 
 /// A resting order filled while its book is empty still writes its fill record,
-/// so a simulation's strategy and post-trade fill counts agree, and the cancels
-/// its order-event cycle sends are recorded too.
+/// so a simulation's strategy and post-trade fill counts agree, without repeating the cancels.
 #[test]
 fn runner_records_a_fill_while_the_quoted_book_is_empty() {
     let (mut runner, order_ids) = runner_with_resting_orders_and_emptied_book();
@@ -8257,8 +9592,7 @@ fn runner_records_a_fill_while_the_quoted_book_is_empty() {
             .position_for_instrument(&InstrumentId::from("KURU1.MONUSDC")),
         400.0
     );
-    // The fill's own cycle sees the feed invalid, so it cancels both resting
-    // orders rather than placing new ones, and each cancel has its record.
+    // The fill neither requotes nor repeats a pending cancel.
     let submits = runner
         .venue
         .requests()
@@ -8272,7 +9606,7 @@ fn runner_records_a_fill_while_the_quoted_book_is_empty() {
         if let PostTradeRecord::Action(action) = record
             && action.action_type == ActionType::Cancel
         {
-            assert_eq!(action.trigger_type, ActionTriggerType::Fill);
+            assert_eq!(action.trigger_type, ActionTriggerType::UnseededFeed);
             assert_eq!(action.bbo, monte_post_trade::BboRecord::default());
         }
     }
@@ -8534,7 +9868,7 @@ fn quoter_and_aggressor_share_instrument_exposure_cap_in_single_cycle() {
 
     for quoter_first in [true, false] {
         let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1000.0)));
-        runtime.set_position_for_instrument(instrument.clone(), 10.0);
+        runtime.set_position_for_instrument(&instrument, 10.0);
         let q_slot = ActorSlot::new(Box::new(make_quoter()), "Midpoint:fair", instrument.clone(), 0.01);
         let a_slot = ActorSlot::new(
             Box::new(make_aggressor()),
@@ -8583,7 +9917,7 @@ fn reduce_position_clamps_combined_orders_across_actors_at_flat() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1000.0));
     state.mode = StrategyMode::ReducePosition;
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument(instrument.clone(), 10.0);
+    runtime.set_position_for_instrument(&instrument, 10.0);
     runtime.add_actor(ActorSlot::new(
         Box::new(Quoter::with_price_change_mode_and_post_only(
             ActorParams::new(
@@ -8631,7 +9965,7 @@ fn reduce_position_clamps_combined_orders_across_actors_at_flat() {
     let mut split_state = flat_state(DrawdownParams::new(500.0, 1000.0));
     split_state.mode = StrategyMode::ReducePosition;
     let mut split_runtime = StrategyRuntime::new(split_state);
-    split_runtime.set_position_for_instrument(instrument.clone(), 10.0);
+    split_runtime.set_position_for_instrument(&instrument, 10.0);
     split_runtime.add_actor(ActorSlot::new(
         Box::new(Quoter::with_price_change_mode_and_post_only(
             ActorParams::new(
@@ -8691,7 +10025,7 @@ fn quoter_non_atomic_reprice_never_double_exposes_past_iterations_max() {
         monte_actors::QuoterPriceChangeMode::SubmitThenCancel,
     ] {
         let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1000.0)));
-        runtime.set_position_for_instrument(instrument.clone(), 10.0);
+        runtime.set_position_for_instrument(&instrument, 10.0);
         runtime.add_actor(ActorSlot::new(
             Box::new(Quoter::with_price_change_mode_and_post_only(
                 ActorParams::new(
@@ -8803,7 +10137,7 @@ fn short_capacity_counts_both_parent_and_child_across_modify_overlap() {
     // Sell 2.0 filled 1.0 -> position -1.0, parent remaining 1.0 (at max_short_position 2.0).
     // A ModifyLimit of qty 1.0 overlaps parent (1.0) + child (1.0) = 2.0 (exposure 3.0 > 2.0)
     // and must degrade to Cancel rather than submitting an overlapping child.
-    runtime.set_position_for_instrument(instrument.clone(), -1.0);
+    runtime.set_position_for_instrument(&instrument, -1.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(StaticIntentActor::new(
@@ -9162,7 +10496,7 @@ fn reduce_position_boundary_clamps_oversized_custom_actor_intents() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
     state.mode = StrategyMode::ReducePosition;
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument(instrument.clone(), 10.0);
+    runtime.set_position_for_instrument(&instrument, 10.0);
     runtime.add_actor(ActorSlot::new(
         Box::new(OversizedReduceActor {
             id: ActorId::from("Custom:a1"),
@@ -9197,7 +10531,7 @@ fn reduce_position_boundary_clamps_oversized_custom_actor_intents() {
     let mut state2 = flat_state(DrawdownParams::new(500.0, 1500.0));
     state2.mode = StrategyMode::ReducePosition;
     let mut runtime2 = StrategyRuntime::new(state2);
-    runtime2.set_position_for_instrument(instrument.clone(), 10.0);
+    runtime2.set_position_for_instrument(&instrument, 10.0);
     runtime2.add_actor(
         ActorSlot::new(
             Box::new(OversizedReduceActor {
@@ -9303,7 +10637,7 @@ fn buy_fill_reducing_existing_short_breach_does_not_escalate_to_reduce_position(
     .unwrap();
     engine
         .strategy
-        .set_position_for_instrument(instrument.clone(), -2.5);
+        .set_position_for_instrument(&instrument, -2.5);
 
     let c0 = engine
         .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
@@ -9376,7 +10710,7 @@ fn cancel_excess_short_sells_credits_pending_cancel_sells() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
     state.max_short_position = Some(2.0);
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument(instrument.clone(), -1.0);
+    runtime.set_position_for_instrument(&instrument, -1.0);
     // Working sells = 3.0 (1.0 PendingCancel + two 1.0 Resting) => exposure 4.0, excess 2.0.
     // Crediting the 1.0 PendingCancel sell leaves only 1.0 uncovered excess, so only 1 Resting sell cancels.
     runtime.add_actor(
@@ -9465,7 +10799,7 @@ fn cancel_excess_short_sells_credits_shared_pending_cancels_once() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
     state.max_short_position = Some(10.0);
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument(instrument.clone(), -5.0);
+    runtime.set_position_for_instrument(&instrument, -5.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(QuietActor(ActorId::from("Custom:q1"))),
@@ -9538,7 +10872,7 @@ fn cancel_excess_short_sells_accounts_for_side_cancel_before_order_cancel() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
     state.max_short_position = Some(2.0);
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument(instrument.clone(), -1.0);
+    runtime.set_position_for_instrument(&instrument, -1.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(StaticIntentActor::new(
@@ -9639,7 +10973,7 @@ fn reduce_position_cancels_stale_quote_when_replacement_cannot_fit() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
     state.mode = StrategyMode::ReducePosition;
     let mut runtime = StrategyRuntime::new(state);
-    runtime.set_position_for_instrument(instrument.clone(), 10.0);
+    runtime.set_position_for_instrument(&instrument, 10.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(ReplacementActor(actor_id.clone(), instrument.clone())),
@@ -9710,9 +11044,9 @@ fn batch_quote_hold_requires_current_orders_position_mode_and_valuation() {
     runtime.state.mode = StrategyMode::Stopped;
     assert!(!runtime.holds_quotes(&values));
     runtime.state.mode = StrategyMode::Normal;
-    runtime.set_position_for_instrument("KURU1.MONUSDC", 100_000.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 100_000.0);
     assert!(!runtime.holds_quotes(&values));
-    runtime.set_position_for_instrument("KURU1.MONUSDC", 0.0);
+    runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 0.0);
     assert!(runtime.holds_quotes(&values));
     runtime.sync_resting_orders(&OrderManager::new("test"));
     assert!(!runtime.holds_quotes(&values));
@@ -9901,7 +11235,7 @@ mod modify_exposure {
             let mut state = flat_state(DrawdownParams::new(500., 1500.));
             state.mode = StrategyMode::ReducePosition;
             let mut runtime = StrategyRuntime::new(state);
-            runtime.set_position_for_instrument(instrument.clone(), position);
+            runtime.set_position_for_instrument(&instrument, position);
             runtime.add_actor(quoter("Quoter:q1", &instrument));
             let mut manager = OrderManager::new("Strategy:test");
             rest(&mut manager, &instrument, "Quoter:q1", Side::Buy, 10.);
@@ -9931,7 +11265,7 @@ mod modify_exposure {
             let mut runtime = StrategyRuntime::new(
                 flat_state(DrawdownParams::new(500., 1500.)).with_max_short_position(10.),
             );
-            runtime.set_position_for_instrument(instrument.clone(), -5.);
+            runtime.set_position_for_instrument(&instrument, -5.);
             let mut manager = OrderManager::new("Strategy:test");
             for id in ["Actor:a", "Actor:b"] {
                 runtime.add_actor(ActorSlot::new(

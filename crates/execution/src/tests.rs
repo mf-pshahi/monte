@@ -513,10 +513,17 @@ fn modify_bid_on(instrument: &str, price: f64) -> OrderIntent {
 }
 
 #[test]
-fn simulated_kalshi_amend_counts_fills_on_either_side_of_the_ack() {
-    let instrument = "KALSHI.TEST";
-    for before_ack in [true, false] {
-        let mut manager = live_bid_on(instrument).with_kalshi_count_fixed_at_intent(true);
+fn simulated_modify_total_counts_fills_on_either_side_of_the_ack() {
+    for (instrument, before_ack, expected) in [
+        ("KALSHI.TEST", true, 7.),
+        ("KALSHI.TEST", false, 7.),
+        ("BINANCE.BTCUSDTP", true, 7.),
+        ("BINANCE.BTCUSDTP", false, 7.),
+        ("OKX.BTCUSDTP", true, 7.),
+        ("BASED.BTCUSDP", true, 7.),
+        ("BINANCE.BTCUSDT", true, 10.),
+    ] {
+        let mut manager = live_bid_on(instrument).with_modify_total_fixed_at_intent(true);
         let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
         let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
         manager
@@ -539,9 +546,13 @@ fn simulated_kalshi_amend_counts_fills_on_either_side_of_the_ack() {
                 .apply_order_event(bid_fill(135, &parent, "parent-fill", 3.))
                 .unwrap();
         }
-        assert_eq!(manager.live_order(&child).unwrap().remaining_quantity, 7.);
+        assert_eq!(
+            manager.live_order(&child).unwrap().remaining_quantity,
+            expected,
+            "{instrument} before_ack={before_ack}"
+        );
         manager
-            .apply_order_event(bid_fill(140, &child, "child-fill", 7.))
+            .apply_order_event(bid_fill(140, &child, "child-fill", expected))
             .unwrap();
         assert_eq!(status(&manager, &child), OrderStatus::Filled);
     }
@@ -1777,29 +1788,6 @@ fn an_order_waiting_for_its_fill_can_expire_after_a_partial_fill() {
     assert_eq!(order.remaining_quantity, 0.0);
 }
 
-/// An order waiting in `PendingFill` can also expire with no fill at all: on
-/// KURU2 a placement that matched nothing and would not rest is answered with
-/// its accept, then Expired, and a cancel can be refused between the two.
-#[test]
-fn an_order_waiting_for_its_fill_can_expire_without_a_fill() {
-    let bid = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
-    let mut manager = manager_with_live_bid();
-    manager.apply_intents([cancel_bid()], 120).unwrap();
-    manager
-        .apply_order_event(cancel_rejected(130, &bid, RejectReason::OrderAlreadyFilled))
-        .unwrap();
-    manager
-        .apply_order_event(OrderEvent::Expired {
-            timestamp: 140,
-            internal_order_id: bid.clone(),
-            transaction_hash: None,
-        })
-        .unwrap();
-    let order = manager.live_order(&bid).unwrap();
-    assert_eq!(order.status, OrderStatus::Expired);
-    assert_eq!(order.filled_quantity, 0.0);
-}
-
 /// A fill that arrives after its order expired still happened, so it counts,
 /// as after a cancel: a cancel refused as filled promised it, and the expiry
 /// of the remainder overtook it. The order stays expired.
@@ -1818,6 +1806,11 @@ fn a_fill_after_its_order_expired_still_counts() {
             transaction_hash: None,
         })
         .unwrap();
+    // An order in PendingFill can expire before any fill reaches us.
+    let order = manager.live_order(&bid).unwrap();
+    assert_eq!(order.status, OrderStatus::Expired);
+    assert_eq!(order.filled_quantity, 0.0);
+
     manager
         .apply_order_event(bid_fill(150, &bid, "fill-1", 4.0))
         .unwrap();
@@ -2029,6 +2022,65 @@ fn ioc_submit_can_fill_partially_and_expire_remaining_quantity() {
     let order = manager.live_order(&internal_order_id).unwrap();
     assert_eq!(order.status, OrderStatus::Expired);
     assert_eq!(order.remaining_quantity, 0.0);
+}
+
+#[test]
+fn a_refused_polymarket_fill_leaves_the_order_as_it_was() {
+    let mut manager = OrderManager::new("Strategy:test");
+    let ioc = OrderIntent::SubmitIoc {
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from("POLYMARKET.TEST"),
+        side: Side::Buy,
+        limit_price: 0.8,
+        quantity: 10.66,
+    };
+    let id = manager.apply_intents([ioc], 100).unwrap()[0]
+        .internal_order_id()
+        .clone();
+    // Both cost more than the 8.528 USDC the order spends.
+    for (fill_id, price, quantity) in [("fill-1", 0.4, 30.0), ("fill-2", 0.79, 20.0)] {
+        let mut fill = bid_fill(110, &id, fill_id, quantity);
+        if let OrderEvent::Filled { price: at, .. } = &mut fill {
+            *at = price;
+        }
+        assert!(manager.apply_order_event(fill).is_err(), "{fill_id}");
+        assert_eq!(manager.live_order(&id).unwrap().remaining_quantity, 10.66);
+    }
+}
+
+#[test]
+fn a_polymarket_ioc_buy_fills_past_its_quantity_only_within_its_usdc() {
+    let fill = |instrument: &str, simulated: bool, price: f64, quantity: f64| {
+        let mut manager =
+            OrderManager::new("Strategy:test").with_modify_total_fixed_at_intent(simulated);
+        let ioc = OrderIntent::SubmitIoc {
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            limit_price: 0.8,
+            quantity: 10.66,
+        };
+        let id = manager.apply_intents([ioc], 100).unwrap()[0]
+            .internal_order_id()
+            .clone();
+        let mut fill = bid_fill(110, &id, "fill-1", quantity);
+        if let OrderEvent::Filled { price: at, .. } = &mut fill {
+            *at = price;
+        }
+        manager
+            .apply_order_event(fill)
+            .map(|_| manager.live_order(&id).unwrap().clone())
+    };
+
+    let order = fill("POLYMARKET.TEST", false, 0.75, 11.370667).unwrap();
+    assert_eq!(order.filled_quantity, 11.370667);
+    assert!(order.remaining_quantity < 0.001);
+
+    let order = fill("POLYMARKET.TEST", true, 0.75, 10.66).unwrap();
+    assert_eq!(order.status, OrderStatus::Filled);
+
+    assert!(fill("POLYMARKET.TEST", false, 0.75, 11.38).is_err());
+    assert!(fill("KALSHI.TEST", false, 0.75, 11.370667).is_err());
 }
 
 #[test]
@@ -3158,6 +3210,67 @@ fn revert_unsent_replace_does_not_revert_parent_if_child_already_advanced() {
     let parent = manager.live_order(&parent_id).unwrap();
     assert_eq!(parent.status, OrderStatus::PendingCancel);
     assert_eq!(parent.replaced_by.as_ref(), Some(&child_id));
+}
+
+/// A resting `PENDLELOB` order keeps its rate, whose price rises with time for
+/// `PT` and falls for `YT`. Only a `PT` bid and a `YT` ask can fill past their
+/// submitted price, and only while resting.
+#[test]
+fn pendle_lob_passive_fill_can_pass_the_limit_only_as_its_rate_drifts() {
+    use crate::transitions::apply_fill;
+    let accepts_at = |token: &str, side, liquidity, price| {
+        let id = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
+        let mut order = manager_with_live_bid().live_order(&id).unwrap().clone();
+        order.instrument = InstrumentId::from(token);
+        order.side = side;
+        order.price = 0.5;
+        apply_fill(&mut order, 120, "f1", liquidity, side, price, 1.0, 0.0).is_ok()
+    };
+    let accepts = |token, side, liquidity| {
+        let worse = if side == Side::Buy { 0.51 } else { 0.49 };
+        accepts_at(token, side, liquidity, worse)
+    };
+    let pt = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let yt = "PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8";
+    assert!(accepts(pt, Side::Buy, FillLiquidity::Passive));
+    assert!(accepts(yt, Side::Sell, FillLiquidity::Passive));
+    assert!(!accepts(pt, Side::Sell, FillLiquidity::Passive));
+    assert!(!accepts(yt, Side::Buy, FillLiquidity::Passive));
+    for liquidity in [FillLiquidity::Aggressive, FillLiquidity::Unknown] {
+        assert!(!accepts(pt, Side::Buy, liquidity));
+        assert!(!accepts(yt, Side::Sell, liquidity));
+    }
+    let amm = "PENDLE.143.PT_USDAT_14JAN2027_88C5D8";
+    assert!(!accepts(amm, Side::Buy, FillLiquidity::Passive));
+    // No rate is worth a full unit before maturity.
+    assert!(accepts_at(pt, Side::Buy, FillLiquidity::Passive, 0.999));
+    for price in [1.0, 50.0] {
+        assert!(!accepts_at(pt, Side::Buy, FillLiquidity::Passive, price));
+    }
+}
+
+/// `PENDLELOB` settles 6-decimal markets in whole units of 0.000001, rounded
+/// against the maker. On a few `YT` that is more than the price slack.
+#[test]
+fn pendle_lob_small_passive_fill_can_pay_the_rounded_unit() {
+    use crate::transitions::apply_fill;
+    let accepts = |instrument: &str, side, limit: f64, price: f64, quantity| {
+        let id = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
+        let mut order = manager_with_live_bid().live_order(&id).unwrap().clone();
+        order.instrument = InstrumentId::from(instrument);
+        order.side = side;
+        order.price = limit;
+        let liquidity = FillLiquidity::Passive;
+        apply_fill(&mut order, 120, "f1", liquidity, side, price, quantity, 0.0).is_ok()
+    };
+    let pt = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let yt = "PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8";
+    // 5 YT at 0.0036579 are worth 18289.5 units, so the bid pays 18290.
+    assert!(accepts(yt, Side::Buy, 0.003_657_9, 0.018_290 / 5.0, 5.0));
+    assert!(accepts(pt, Side::Sell, 0.996_342_1, 0.049_817 / 0.05, 0.05));
+    // Two units more are not a rounding.
+    assert!(!accepts(yt, Side::Buy, 0.003_657_9, 0.018_292 / 5.0, 5.0));
+    assert!(!accepts("KURU2.MONUSDC", Side::Buy, 0.003_657_9, 0.018_290 / 5.0, 5.0));
 }
 
 #[test]

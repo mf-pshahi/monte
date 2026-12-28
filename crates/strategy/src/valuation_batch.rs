@@ -1,4 +1,5 @@
-use crate::MarketDataEngine;
+use crate::{ActorSlot, MarketDataEngine, price_collar::valid_reference};
+use monte_actors::usable_edge_bps;
 use monte_core::SignalId;
 use monte_signals::{SignalNotification, SignalSnapshot, SignalUpdate};
 use std::borrow::Cow;
@@ -13,6 +14,11 @@ pub struct ValuationBatch {
     // Deferred batches retain their own values but share this fixed mapping.
     slots: Arc<[usize]>,
     values: Vec<Valuation>,
+    // Positions in values, once per distinct order reference in this graph.
+    order_references: Vec<usize>,
+    // Once per distinct edge Signal. Unlike `values`, captured after the
+    // end-of-packet decision, which has already acted on earlier changes.
+    edges: Vec<Valuation>,
 }
 
 #[derive(Clone)]
@@ -40,11 +46,79 @@ impl ValuationBatch {
         Self {
             slots: slots.into(),
             values,
+            order_references: Vec::new(),
+            edges: Vec::new(),
         }
     }
 
+    pub fn for_actors<'a>(
+        data: &MarketDataEngine,
+        actors: impl Iterator<Item = &'a ActorSlot> + Clone,
+    ) -> Self {
+        let mut batch = Self::new(data, actors.clone().flat_map(ActorSlot::valuations));
+        batch.edges = Self::new(
+            data,
+            actors.clone().filter_map(|actor| actor.edge_signal.as_ref()),
+        )
+        .values;
+        for id in actors.filter_map(|actor| actor.order_reference_price.as_ref()) {
+            if let Some(index) = data.signal_index(id) {
+                batch.order_references.push(batch.slots[index]);
+            }
+        }
+        batch.order_references.sort_unstable();
+        batch.order_references.dedup();
+        batch
+    }
+
+    /// Compare the last normal decision's snapshot (captured before the
+    /// packet tail) with the final state after all cleanup callbacks.
+    /// Report whether usability changed so only instruments with collars
+    /// need to reevaluate moves between two usable prices.
+    pub fn changed_order_references<'a>(
+        &'a self,
+        data: &'a MarketDataEngine,
+    ) -> impl Iterator<Item = (&'a SignalId, bool)> {
+        self.order_references.iter().filter_map(move |&slot| {
+            let value = &self.values[slot];
+            let before = valid_reference(Some(&value.before));
+            let after = valid_reference(data.signal_snapshot_by_index(value.index));
+            (before != after).then(|| {
+                (
+                    &data.signal_graph.topological_order()[value.index],
+                    before.is_some() != after.is_some(),
+                )
+            })
+        })
+    }
+
     pub fn capture(&mut self, data: &MarketDataEngine) {
-        for value in &mut self.values {
+        Self::capture_values(&mut self.values, data);
+    }
+
+    /// Call after the end-of-packet decision and before any cleanup,
+    /// including `on_time_clock_cleanup`.
+    pub fn capture_edges(&mut self, data: &MarketDataEngine) {
+        Self::capture_values(&mut self.edges, data);
+    }
+
+    /// Edge Signals whose usable value cleanup changed. The next packet starts
+    /// from the new value, so it would not notice the change itself.
+    pub fn changed_edges<'a>(
+        &'a self,
+        data: &'a MarketDataEngine,
+    ) -> impl Iterator<Item = &'a SignalId> {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                let after = data.signal_snapshot_by_index(edge.index);
+                usable_edge_bps(&edge.before) != after.and_then(usable_edge_bps)
+            })
+            .map(|edge| &data.signal_graph.topological_order()[edge.index])
+    }
+
+    fn capture_values(values: &mut [Valuation], data: &MarketDataEngine) {
+        for value in values {
             let snapshot = data
                 .signal_snapshot_by_index(value.index)
                 .expect("valuation index");

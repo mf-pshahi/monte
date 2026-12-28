@@ -97,6 +97,9 @@ pub enum ActionTriggerType {
     /// A feed's book crossed (best bid above best ask), so every open order
     /// was cancelled.
     CrossedBook,
+    /// A feed whose book the strategy needs lost it after having one, as
+    /// after an empty snapshot, so every open order was cancelled.
+    UnseededFeed,
     /// Live only: a feed lost messages on the way here, so its book may be
     /// wrong and every open order was cancelled.
     FeedGap,
@@ -104,6 +107,9 @@ pub enum ActionTriggerType {
     /// resumed at that deadline with nothing else to run a cycle.
     PnlMarkResume,
     Funding,
+    /// Simulation only: a Pendle yield token paid interest or a Pendle
+    /// instrument matured.
+    Yield,
     /// The strategy's trading hours opened or closed, so it ran a cycle at
     /// that boundary with nothing else to run one.
     TradingHours,
