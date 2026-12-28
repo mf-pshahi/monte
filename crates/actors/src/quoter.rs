@@ -4,8 +4,8 @@ use monte_core::{ActorId, Side};
 
 use self::levels::side_orders;
 use crate::helpers::{
-    edge_bps, order_quantity, round_down_to_tick, round_up_to_tick, side_allowed, skewed_edges,
-    tradable,
+    edge_bps, order_quantity, overlap_fits, round_down_to_tick, round_up_to_tick, side_allowed,
+    skewed_edges, tradable,
 };
 use crate::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, ActorParams,
@@ -139,6 +139,8 @@ impl Quoter {
             if already_open + desired_quantity > reducible + 1e-9 * reducible.max(1.0) {
                 return false;
             }
+        } else if already_open > 0.0 {
+            return overlap_fits(ctx, &self.params, side, already_open + desired_quantity);
         }
         true
     }
@@ -443,7 +445,9 @@ impl Quoter {
             orders => (preferred_resting_order(orders, side), false),
         };
         let Some(mut resting) = preferred else {
-            self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
+            if self.can_submit_side(ctx, side, desired_quantity) {
+                self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
+            }
             return;
         };
         let must_wait_for_ack = |order: &RestingOrder| {

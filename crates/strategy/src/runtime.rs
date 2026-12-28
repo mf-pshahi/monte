@@ -959,6 +959,14 @@ impl StrategyRuntime {
                 // A delayed modify left an older quote resting. Recheck it
                 // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
+                    // A sibling may have been using the last of this
+                    // instrument's capacity until this acknowledgement.
+                    || events.iter().any(|event| {
+                        event.instrument == slot.instrument
+                            && &event.actor_id != slot.actor.id()
+                            && event.event == ActorOrderEventKind::CancelAccepted
+                            && event.status == ActorOrderStatus::Canceled
+                    })
                     // The reference or edge may have recovered while a cancel
                     // was pending. Recheck both an absent quote and a surviving
                     // one, including after a retry or a collar-blocked modify.

@@ -1,6 +1,6 @@
 use monte_core::{BookLevel, Side};
 
-use crate::{ActorParams, IterationLimits, OrderSizeRules, StrategyMode};
+use crate::{ActorContext, ActorParams, IterationLimits, OrderSizeRules, StrategyMode};
 
 /// Iterations within this of a threshold count as reaching it, so a position
 /// of exactly `n × quantity` is `n` iterations despite float rounding (for
@@ -160,6 +160,28 @@ pub(crate) fn side_allowed(
             Side::Sell => position + in_flight > 0.0,
         },
     }
+}
+
+/// When orders overlap, all of them can fill. Include the entire new
+/// order in the total and allow a fill exactly at the limit.
+pub(crate) fn overlap_fits(
+    ctx: &ActorContext,
+    params: &ActorParams,
+    side: Side,
+    total_on_side: f64,
+) -> bool {
+    let fits = |position: f64, limits: &IterationLimits| {
+        let toward_side = match side {
+            Side::Buy => position,
+            Side::Sell => -position,
+        };
+        toward_side + total_on_side
+            <= (limits.iterations_max_with_inflights + ITERATION_TOLERANCE) * params.quantity
+    };
+    fits(ctx.instrument_position, &params.limits)
+        && params
+            .global_skew
+            .is_none_or(|global| fits(ctx.global_position.unwrap_or(0.0), &global.limits))
 }
 
 /// Whether `side` would grow a position that has reached `iterations_max`, or

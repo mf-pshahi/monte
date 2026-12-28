@@ -10020,12 +10020,15 @@ fn quoter_non_atomic_reprice_never_double_exposes_past_iterations_max() {
     )]);
     let fvs = |price: f64| BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(price, true))]);
 
-    for mode in [
+    for (mode, position) in [
         monte_actors::QuoterPriceChangeMode::CancelAndSubmit,
         monte_actors::QuoterPriceChangeMode::SubmitThenCancel,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|mode| [5.0, 10.0].map(move |position| (mode, position)))
+    {
         let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1000.0)));
-        runtime.set_position_for_instrument(&instrument, 10.0);
+        runtime.set_position_for_instrument(&instrument, position);
         runtime.add_actor(ActorSlot::new(
             Box::new(Quoter::with_price_change_mode_and_post_only(
                 ActorParams::new(
@@ -10066,14 +10069,14 @@ fn quoter_non_atomic_reprice_never_double_exposes_past_iterations_max() {
         runtime.sync_resting_orders(&om);
 
         // Move fair value so the resting buy must reprice while its cancel is not
-        // yet confirmed. Total open buy must remain <= 10 (worst-case long <= 20).
+        // yet confirmed. Even half an iteration of free capacity is too little.
         let reprice_intents = runtime.collect_actor_intents_from_snapshots(&fvs(100.55), &books);
         let _ = om.apply_intents(reprice_intents, 200).unwrap();
         let open_buy = open_quantity_on_side(&om, &instrument, Side::Buy);
         assert!(
-            10.0 + open_buy <= 20.0 + 1e-9,
+            position + open_buy <= 20.0 + 1e-9,
             "mode={mode:?}: worst-case long {} exceeded cap 20.0 (open_buy={open_buy})",
-            10.0 + open_buy
+            position + open_buy
         );
         assert_eq!(
             om.live_order(&initial_buy).unwrap().status,
@@ -10102,11 +10105,12 @@ fn quoter_non_atomic_reprice_never_double_exposes_past_iterations_max() {
             filled_quantity: 0.0,
             event: ActorOrderEventKind::CancelAccepted,
         };
-        let post_cancel_intents = match mode {
-            monte_actors::QuoterPriceChangeMode::SubmitThenCancel => runtime
-                .collect_actor_intents_from_order_events(&fvs(100.55), &books, &[actor_ev], false),
-            _ => runtime.collect_actor_intents_from_snapshots(&fvs(100.55), &books),
-        };
+        let post_cancel_intents = runtime.collect_actor_intents_from_order_events(
+            &fvs(100.55),
+            &books,
+            &[actor_ev],
+            false,
+        );
         let post_reqs = om.apply_intents(post_cancel_intents, 202).unwrap();
         assert!(
             post_reqs
@@ -10115,7 +10119,7 @@ fn quoter_non_atomic_reprice_never_double_exposes_past_iterations_max() {
             "mode={mode:?}: expected replacement buy after CancelAccepted"
         );
         assert!(
-            10.0 + open_quantity_on_side(&om, &instrument, Side::Buy) <= 20.0 + 1e-9,
+            position + open_quantity_on_side(&om, &instrument, Side::Buy) <= 20.0 + 1e-9,
             "mode={mode:?}: replacement buy exceeded cap"
         );
     }
@@ -11222,6 +11226,66 @@ mod modify_exposure {
             ),
         )]);
         runtime.collect_actor_intents(fair_value(100., true), &books)
+    }
+
+    #[test]
+    fn cancel_releases_capacity_to_a_sibling_without_a_signal_change() {
+        let instrument = InstrumentId::from("HYPERLIQUID.MONUSDC");
+        let mut state = flat_state(DrawdownParams::new(500., 1500.));
+        state.mode = StrategyMode::ReducePosition;
+        let mut runtime = StrategyRuntime::new(state);
+        runtime.set_position_for_instrument(&instrument, 10.);
+        let mut first = quoter("Quoter:first", &instrument);
+        first.valuation = SignalId::from("Midpoint:stale");
+        runtime.add_actor(first);
+        runtime.add_actor(quoter("Quoter:second", &instrument));
+        let mut manager = OrderManager::new("Strategy:siblings");
+        let id = rest(&mut manager, &instrument, "Quoter:first", Side::Sell, 10.);
+        runtime.sync_resting_orders(&manager);
+        let values = BTreeMap::from([
+            (SignalId::from("Midpoint:stale"), fair_value(100., false)),
+            (SignalId::from("Midpoint:fair"), fair_value(100., true)),
+        ]);
+        let books = BTreeMap::from([(
+            instrument.clone(),
+            BookEvent::new(
+                instrument.clone(),
+                vec![BookLevel::new(99.9, 100.)],
+                vec![BookLevel::new(100.1, 100.)],
+            ),
+        )]);
+        let intents = runtime.collect_actor_intents_from_snapshots(&values, &books);
+        let requests = manager.apply_intents(intents, 12).unwrap();
+        assert!(matches!(requests.as_slice(), [OrderRequest::Cancel(_)]));
+        manager
+            .apply_order_event(OrderEvent::CancelAccepted {
+                timestamp: 13,
+                internal_order_id: id.clone(),
+                transaction_hash: None,
+            })
+            .unwrap();
+        runtime.sync_resting_orders(&manager);
+        let event = ActorOrderEvent {
+            timestamp: 13,
+            internal_order_id: id,
+            actor_id: ActorId::from("Quoter:first"),
+            instrument,
+            side: Side::Sell,
+            status: ActorOrderStatus::Canceled,
+            remaining_quantity: 0.,
+            filled_quantity: 0.,
+            event: ActorOrderEventKind::CancelAccepted,
+        };
+        let intents =
+            runtime.collect_actor_intents_from_order_events(&values, &books, &[event], false);
+        let requests = manager.apply_intents(intents, 14).unwrap();
+        assert!(matches!(
+            requests.as_slice(),
+            [OrderRequest::Submit(submit)]
+                if submit.actor_id == ActorId::from("Quoter:second")
+                    && submit.side == Side::Sell
+                    && submit.quantity == 10.
+        ));
     }
 
     #[test]

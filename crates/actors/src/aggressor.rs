@@ -1,7 +1,8 @@
 use monte_core::{ActorId, BookLevel, Side};
 
 use crate::helpers::{
-    executable_buy, executable_sell, order_quantity, side_allowed, skewed_edges, tradable,
+    executable_buy, executable_sell, order_quantity, overlap_fits, side_allowed, skewed_edges,
+    tradable,
 };
 use crate::{Actor, ActorContext, ActorParams, OrderIntent};
 
@@ -117,7 +118,16 @@ impl Actor for Aggressor {
         intents
             .into_iter()
             .filter(|intent| match intent {
-                OrderIntent::SubmitIoc { quantity, .. } => *quantity > 0.0,
+                OrderIntent::SubmitIoc { side, quantity, .. } => {
+                    let open = match side {
+                        Side::Buy => buy_in_flight,
+                        Side::Sell => -sell_in_flight,
+                    };
+                    *quantity > 0.0
+                        && (ctx.mode != crate::StrategyMode::Normal
+                            || ctx.other_open_quantity.on_side(*side) == 0.0
+                            || overlap_fits(ctx, &self.params, *side, open + quantity))
+                }
                 _ => true,
             })
             .collect()

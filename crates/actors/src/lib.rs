@@ -3279,6 +3279,33 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_asks_must_fit_both_local_and_global_limits() {
+        let limits = IterationLimits::quoter(1., 2., 0.);
+        let params = ActorParams::new("Quoter:q1", "KURU1.MONUSDC", 10., limits, 10., 0., 0.)
+            .with_global_skew(limits, 0., 0.);
+        let quoter =
+            Quoter::with_price_change_mode(params, 0.1, QuoterPriceChangeMode::CancelAndSubmit);
+        let mut context = ctx(0., StrategyMode::Normal, true, vec![]);
+        context.other_open_quantity.sell = 10.;
+        for (local, global, fits) in [(0., 0., true), (-5., 0., false), (0., -5., false)] {
+            context.instrument_position = local;
+            context.global_position = Some(global);
+            let intents = quoter.on_signal_update(&context);
+            assert_eq!(
+                intents.iter().any(|intent| matches!(
+                    intent,
+                    OrderIntent::SubmitLimit {
+                        side: Side::Sell,
+                        ..
+                    }
+                )),
+                fits,
+                "local={local}, global={global}, intents={intents:?}"
+            );
+        }
+    }
+
+    #[test]
     fn quoter_respects_sibling_open_quantity_and_reduce_position_overlap() {
         let params = ActorParams::new(
             "Quoter:q1",
@@ -3355,6 +3382,18 @@ mod tests {
         assert_eq!(
             ioc_sides(aggressor.on_signal_update(&context)),
             [Side::Sell]
+        );
+
+        // The sibling's bid leaves room for five, less than this IOC.
+        context.instrument_position = 5.;
+        assert_eq!(
+            ioc_sides(aggressor.on_signal_update(&context)),
+            [Side::Sell]
+        );
+        context.instrument_position = 0.;
+        assert_eq!(
+            ioc_sides(aggressor.on_signal_update(&context)),
+            [Side::Buy, Side::Sell]
         );
 
         let mut reduce_ctx = ctx(10.0, StrategyMode::ReducePosition, true, vec![]);

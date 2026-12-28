@@ -1046,12 +1046,12 @@ class StrategySimulationTests(unittest.TestCase):
             )
             self.assert_summary_pnl_identity(result.summary)
             stats = result.summary["instr_stats"]["KURU2.MONUSDC"]
-            self.assertEqual(stats["num_submit_attempts"], 2465)
-            self.assertEqual(stats["num_cancel_successes"], 2414)
-            self.assertEqual(stats["num_fills"], 59)
-            self.assertEqual(stats["ending_position"], -413.46187597169956)
+            self.assertEqual(stats["num_submit_attempts"], 2235)
+            self.assertEqual(stats["num_cancel_successes"], 2186)
+            self.assertEqual(stats["num_fills"], 54)
+            self.assertEqual(stats["ending_position"], -694.9117205233997)
             self.assertEqual(stats["ending_mark_price"], 0.0082245)
-            self.assertAlmostEqual(result.summary["pnl"], 0.15399236407158146)
+            self.assertAlmostEqual(result.summary["pnl"], 0.20155809297954796)
             self.assert_matches_path(output.actions_csv, expected_dir / "actions.csv")
             self.assert_matches_path(output.responses_csv, expected_dir / "responses.csv")
             self.assert_matches_path(output.fills_csv, expected_dir / "fills.csv")
@@ -1093,9 +1093,9 @@ class StrategySimulationTests(unittest.TestCase):
 
             response_rows = self.read_responses_and_fills(output.directory)
             response_types = [row["response_type"] for row in response_rows]
-            self.assertEqual(response_types.count("accepted"), 2463)
-            self.assertEqual(response_types.count("cancel_accepted"), 2414)
-            self.assertEqual(response_types.count("fill"), 59)
+            self.assertEqual(response_types.count("accepted"), 2233)
+            self.assertEqual(response_types.count("cancel_accepted"), 2186)
+            self.assertEqual(response_types.count("fill"), 54)
             accepted = next(
                 row for row in response_rows if row["response_type"] == "accepted"
             )
@@ -1658,9 +1658,9 @@ class StrategySimulationTests(unittest.TestCase):
             moves,
             {
                 (0, 3): 2,  # the opening ladders
-                (1, 0): 191,  # out by one, a quote pulled at a limit, or a cancel
+                (1, 0): 185,  # out by one, a quote pulled at a limit, or a cancel
                 # whose submit waits for it to be confirmed
-                (0, 1): 199,  # back in from num_levels - 1, a refill, or that submit
+                (0, 1): 193,  # back in from num_levels - 1, a refill, or that submit
                 (1, 1): 143,  # in by one from a full ladder
             },
         )
@@ -1669,8 +1669,8 @@ class StrategySimulationTests(unittest.TestCase):
         cancels = Counter(
             row["actor_id"] for row in action_rows if row["action_type"] == "cancel"
         )
-        self.assertEqual(cancels[depth_id], 334)
-        self.assertEqual(sum(cancels.values()) - cancels[depth_id], 2718)
+        self.assertEqual(cancels[depth_id], 328)
+        self.assertEqual(sum(cancels.values()) - cancels[depth_id], 2664)
 
     def test_a_paused_strategy_resumes_at_its_pnl_mark_resume_deadline(self) -> None:
         """The run starts paused until Coinbase's midpoint is valid, then waits
@@ -2339,7 +2339,7 @@ class StrategySimulationTests(unittest.TestCase):
         """A Quoter on HELLOTRADE.BTCUSDCP, a level venue, with a 0.5 bp edge
         so that it meets HelloTrade's own offers.
 
-        The minute is inside a burst of 0.0002 BTC buys. Six print through
+        The minute is inside a burst of 0.0002 BTC buys. Seven print through
         our asks and fill each for the 0.0002 or 0.00021 traded rather than
         its whole size; the first, at 13:56:46.008, prints at 81635.82,
         through our ask at 81634.5. No bid fills, and no post-only order is
@@ -2370,8 +2370,8 @@ class StrategySimulationTests(unittest.TestCase):
         ):
             stats = expected_result["instr_stats"]["HELLOTRADE.BTCUSDCP"]
             self.assertEqual(stats["num_submit_rejects"], 0)
-            self.assertEqual(stats["num_fills"], 6)
-            self.assertAlmostEqual(stats["pass_volume"], 0.00123)
+            self.assertEqual(stats["num_fills"], 7)
+            self.assertAlmostEqual(stats["pass_volume"], 0.00144)
             self.assertEqual(stats["aggr_volume"], 0.0)
             self.assert_simulation_csvs(tmp_path, expected_dir)
             responses = self.read_responses_and_fills(tmp_path)
@@ -2379,7 +2379,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(rejects, [])
             fills = [row for row in responses if row["response_type"] == "fill"]
             asks = [row for row in fills if row["side"] == "sell"]
-            self.assertEqual(len(asks), 6)
+            self.assertEqual(len(asks), 7)
             for ask in asks:
                 self.assertIn(ask["quantity"], {"0.0002", "0.00021"})
                 self.assertGreater(float(ask["remaining_quantity"]), 0)

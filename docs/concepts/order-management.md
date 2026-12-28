@@ -294,7 +294,9 @@ until its fill, expiry, or reject. See
 [Short limit](strategies/README.md#short-limit).
 
 An Actor is woken by the events applied to its orders. A Quoter requotes when an
-order or cancel is accepted.
+order or cancel is accepted. An accepted cancel also wakes other Actors on the
+same instrument so they can use the capacity it freed without waiting for a
+new Signal value.
 
 The events the strategy takes from a venue at once are all applied before any
 Actor runs, and then the Actors run once. A receipt that both acknowledges and
